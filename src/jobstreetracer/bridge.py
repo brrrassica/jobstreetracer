@@ -268,7 +268,7 @@ class BridgeHandler(SimpleHTTPRequestHandler):
 
     def _serve_setup_status(self) -> None:
         try:
-            host, port = self.server.server_address  # type: ignore[misc]
+            host, port = self.server.server_address[:2]  # type: ignore[misc]
             status = bridge_setup.setup_status(host=str(host), port=int(port))
             self._json(HTTPStatus.OK, status)
         except Exception as exc:
@@ -279,7 +279,7 @@ class BridgeHandler(SimpleHTTPRequestHandler):
         enabled = body.get("enabled", True)
         method = str(body.get("method") or "auto")
         try:
-            host, port = self.server.server_address  # type: ignore[misc]
+            host, port = self.server.server_address[:2]  # type: ignore[misc]
             if enabled:
                 state = bridge_setup.enable_autostart(
                     host=str(host),

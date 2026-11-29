@@ -249,8 +249,27 @@ def _write_linux_user_service(cmd: list[str]) -> Path:
     path.write_text(content, encoding="utf-8")
     if shutil.which("systemctl"):
         _run(["systemctl", "--user", "daemon-reload"])
-        _run(["systemctl", "--user", "enable", "--now", LINUX_USER_UNIT])
+        result = _run(["systemctl", "--user", "enable", "--now", LINUX_USER_UNIT])
+        if result.returncode != 0:
+            detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
+            raise RuntimeError(f"systemctl enable failed: {detail}")
     return path
+
+
+def _remove_linux_desktop() -> None:
+    desktop = _linux_desktop_path()
+    if desktop.exists():
+        desktop.unlink()
+
+
+def _remove_linux_user_service() -> None:
+    if shutil.which("systemctl"):
+        _run(["systemctl", "--user", "disable", "--now", LINUX_USER_UNIT])
+    unit = _linux_user_unit_path()
+    if unit.exists():
+        unit.unlink()
+        if shutil.which("systemctl"):
+            _run(["systemctl", "--user", "daemon-reload"])
 
 
 def _write_windows_autostart(cmd: list[str]) -> Path:
@@ -307,6 +326,12 @@ def enable_autostart(
     if sys.platform.startswith("linux"):
         chosen = method if method in {"linux-login", "linux-user-service"} else "linux-login"
         try:
+            # Remove the other mechanism first so only one artifact starts the
+            # bridge at login (otherwise both may run and fight over the port).
+            if chosen == "linux-user-service":
+                _remove_linux_desktop()
+            else:
+                _remove_linux_user_service()
             if chosen == "linux-user-service":
                 path = _write_linux_user_service(cmd)
             else:
@@ -383,22 +408,14 @@ def disable_autostart(*, root: Path | None = None) -> AutostartState:
     root = (root or package_root()).resolve()
     errors: list[str] = []
     if sys.platform.startswith("linux"):
-        desktop = _linux_desktop_path()
-        if desktop.exists():
-            try:
-                desktop.unlink()
-            except Exception as exc:
-                errors.append(str(exc))
-        unit = _linux_user_unit_path()
-        if shutil.which("systemctl"):
-            _run(["systemctl", "--user", "disable", "--now", LINUX_USER_UNIT])
-        if unit.exists():
-            try:
-                unit.unlink()
-                if shutil.which("systemctl"):
-                    _run(["systemctl", "--user", "daemon-reload"])
-            except Exception as exc:
-                errors.append(str(exc))
+        try:
+            _remove_linux_desktop()
+        except Exception as exc:
+            errors.append(str(exc))
+        try:
+            _remove_linux_user_service()
+        except Exception as exc:
+            errors.append(str(exc))
         state = autostart_status(root=root)
         if errors:
             state.error = "; ".join(errors)

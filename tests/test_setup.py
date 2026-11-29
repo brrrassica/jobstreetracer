@@ -180,6 +180,21 @@ def test_enable_autostart_user_service_writes_unit(linux_env: Path, tmp_path: Pa
     assert not unit.exists()
 
 
+def test_enable_autostart_linux_login_removes_user_service(linux_env: Path, tmp_path: Path) -> None:
+    service_state = setup.enable_autostart(root=tmp_path, method="linux-user-service")
+    assert service_state.enabled is True
+    unit = linux_env / "systemd" / "user" / setup.LINUX_USER_UNIT
+    assert unit.is_file()
+
+    login_state = setup.enable_autostart(root=tmp_path, method="linux-login")
+    assert login_state.enabled is True
+    assert login_state.method == "linux-login"
+
+    desktop = linux_env / "autostart" / setup.LINUX_DESKTOP_ID
+    assert desktop.is_file()
+    assert not unit.exists()
+
+
 def test_enable_autostart_reports_write_failure(linux_env: Path, tmp_path: Path, monkeypatch) -> None:
     def boom(cmd: list[str]) -> Path:
         raise OSError("disk on fire")
