@@ -179,8 +179,6 @@ def test_setup_status_endpoint(run_server, monkeypatch) -> None:
 
 
 def test_setup_status_endpoint_ipv6(monkeypatch) -> None:
-    import socket
-
     monkeypatch.setattr(
         bridge.bridge_setup,
         "setup_status",
