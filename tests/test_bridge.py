@@ -178,6 +178,32 @@ def test_setup_status_endpoint(run_server, monkeypatch) -> None:
     assert payload["port"] == int(server.base.rsplit(":", 1)[1])
 
 
+def test_setup_status_endpoint_ipv6(monkeypatch) -> None:
+    monkeypatch.setattr(
+        bridge.bridge_setup,
+        "setup_status",
+        lambda *, host, port: {"ok": True, "host": host, "port": port},
+    )
+    try:
+        server = BridgeServer(("::1", 0), BridgeState(config_path=None, static_dir=None))
+    except OSError:
+        pytest.skip("IPv6 loopback unavailable")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address[:2]
+        req = Request(f"http://[{host}]:{port}/api/setup/status", method="GET")
+        with urlopen(req) as resp:
+            status = resp.status
+            payload = json.loads(resp.read().decode("utf-8"))
+        assert status == 200
+        assert "error" not in payload
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_root_redirects_to_pwa(run_server) -> None:
     # Requesting the bare root issues a 302 to /jobstreetracer/.
     server = run_server()
