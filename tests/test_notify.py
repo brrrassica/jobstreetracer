@@ -21,9 +21,13 @@ def make_job(job_id: str, title: str = "Data Engineer") -> Job:
 
 def test_build_messages_chunks_and_covers_all_jobs() -> None:
     jobs = [make_job(str(i), f"Job {i}") for i in range(80)]
-    messages = build_messages(jobs, max_chars=1200)
+    messages = build_messages(jobs, max_bytes=1200)
     assert len(messages) > 1
-    assert all(len(text) <= 1200 for text, _ in messages)
+    from jobstreetracer.notify import _byte_size
+
+    for text, _ in messages:
+        # Post-parse bytes are what Telegram enforces, not escaped length.
+        assert _byte_size(text) <= 1200
     ids = [job_id for _, job_ids in messages for job_id in job_ids]
     assert ids == [str(i) for i in range(80)]
 
@@ -106,8 +110,11 @@ def test_build_messages_truncation_produces_valid_html() -> None:
                 self.stack.pop()
 
     jobs = [make_job("1", "X" * 400), make_job("2", "Y" * 400)]
-    messages = build_messages(jobs, max_chars=300)
-    assert all(len(text) <= 300 for text, _ in messages)
+    messages = build_messages(jobs, max_bytes=300)
+    for text, _ in messages:
+        from jobstreetracer.notify import _byte_size
+
+        assert _byte_size(text) <= 300
     for text, _ in messages:
         checker = TagChecker()
         checker.feed(text)
@@ -137,8 +144,60 @@ def test_send_jobs_does_not_mark_on_partial_failure(monkeypatch) -> None:
 
 def test_build_messages_large_single_job_respects_max_chars() -> None:
     jobs = [make_job("1", "First"), make_job("2", "A" * 5000)]
-    messages = build_messages(jobs, max_chars=300)
+    messages = build_messages(jobs, max_bytes=300)
 
-    assert all(len(text) <= 300 for text, _ in messages)
+    for text, _ in messages:
+        assert len(text.encode("utf-8")) <= 300
     ids = [job_id for _, job_ids in messages for job_id in job_ids]
     assert ids == ["1", "2"]
+
+
+def test_build_messages_budgets_post_parse_bytes() -> None:
+    """Sizing must count UTF-8 bytes after entity parsing, not escaped chars."""
+    from html import unescape
+
+    from jobstreetracer.notify import _byte_size
+
+    # &quot; shrinks on parse; an escaped-char budget overestimates size here.
+    jobs = [
+        make_job(str(i), title=f'&quot;Job {i}&quot; — café &amp; 더하기')
+        for i in range(60)
+    ]
+    messages = build_messages(jobs, max_bytes=1000)
+    assert len(messages) > 1
+    for text, _ in messages:
+        assert _byte_size(text) <= 1000
+        assert len(text.encode("utf-8")) <= 2000
+        # Entity parsing can only shrink escaped text; the real post-parse
+        # size must fit the Telegram limit the budget targets.
+        assert len(unescape(text).encode("utf-8")) == _byte_size(text)
+
+
+def test_build_messages_truncation_fits_byte_budget() -> None:
+    """A single oversized job is truncated to the post-parse byte budget."""
+    from jobstreetracer.notify import _byte_size
+
+    jobs = [make_job("1", "メ" * 3000)]  # 3 bytes per char when unescaped
+    messages = build_messages(jobs, max_bytes=300)
+    text, ids = messages[0]
+    assert ids == ["1"]
+    assert _byte_size(text) <= 300
+
+
+def test_send_jobs_rejects_non_numeric_topic(monkeypatch) -> None:
+    notifier = TelegramNotifier("token", ["111"], topic_id="general")
+    with pytest.raises(NotificationError) as exc_info:
+        notifier.send_jobs([make_job("1")])
+    assert "must be a number" in str(exc_info.value)
+
+
+def test_send_jobs_accepts_numeric_topic(monkeypatch) -> None:
+    notifier = TelegramNotifier("token", ["111"], topic_id="42")
+
+    def fake_send(text: str, *, chat_id: str, retry: bool = True) -> None:
+        pass
+
+    monkeypatch.setattr(notifier, "_send_message", fake_send)
+    monkeypatch.setattr("jobstreetracer.notify.time.sleep", lambda _: None)
+    result = notifier.send_jobs([make_job("1")])
+    assert result.sent_ids == ["1"]

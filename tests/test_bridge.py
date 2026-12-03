@@ -382,19 +382,66 @@ def test_refresh_accepts_valid_search_and_max_pages(run_server, monkeypatch) -> 
     assert captured["kwargs"]["max_pages"] == 2
 
 
+@pytest.fixture
+def telegram_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A minimal config plus Telegram env so /api/telegram can load credentials."""
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[[search]]\nname = "s"\nkeywords = "x"\n', encoding="utf-8")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_IDS", "11,22")
+    return cfg
+
+
 # --------------------------------------------------------------------------
 # /api/telegram
 # --------------------------------------------------------------------------
-def test_telegram_validates_required_fields(run_server) -> None:
-    server = run_server()
+def test_telegram_requires_config(run_server, tmp_path) -> None:
+    server = run_server(config_path=tmp_path / "missing.toml")
     status, payload = server.post(
-        "/api/telegram", body={"token": "t"}, headers={"X-JSR-Bridge": "1"}
+        "/api/telegram", body={"text": "hi"}, headers={"X-JSR-Bridge": "1"}
     )
+    assert status == 503
+    assert "not configured" in payload["error"]
+
+
+def test_telegram_validates_required_fields(run_server, telegram_config) -> None:
+    server = run_server(config_path=telegram_config)
+    status, payload = server.post("/api/telegram", body={}, headers={"X-JSR-Bridge": "1"})
     assert status == 400
     assert "required" in payload["error"]
 
 
-def test_telegram_relays_to_api(run_server, monkeypatch) -> None:
+def test_telegram_ignores_caller_supplied_token(
+    run_server, telegram_config, monkeypatch
+) -> None:
+    """Credentials come from the local config; a hostile page's token is ignored."""
+    sent: list[str] = []
+
+    class FakeResponse:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"ok": True}
+
+    monkeypatch.setattr(
+        bridge.requests,
+        "post",
+        lambda url, **kw: sent.append(url) or FakeResponse(),
+    )
+    server = run_server(config_path=telegram_config)
+    status, payload = server.post(
+        "/api/telegram",
+        body={"token": "999:evil", "chat_ids": ["666"], "text": "<b>hi</b>"},
+        headers={"X-JSR-Bridge": "1"},
+    )
+    assert status == 200
+    assert payload["ok"] is True
+    assert sent == [s for s in sent if s.endswith("/bot123:abc/sendMessage")]
+    assert len(sent) == 2  # both configured chats, not the caller's "666"
+
+
+def test_telegram_relays_to_api(run_server, telegram_config, monkeypatch) -> None:
     sent: list[dict[str, Any]] = []
 
     class FakeResponse:
@@ -412,12 +459,10 @@ def test_telegram_relays_to_api(run_server, monkeypatch) -> None:
 
     monkeypatch.setattr(bridge.requests, "post", fake_post)
 
-    server = run_server()
+    server = run_server(config_path=telegram_config)
     status, payload = server.post(
         "/api/telegram",
         body={
-            "token": "123:abc",
-            "chat_ids": ["11", "22"],
             "text": "<b>hi</b>",
             "topic_id": "5",
         },
@@ -433,7 +478,7 @@ def test_telegram_relays_to_api(run_server, monkeypatch) -> None:
     assert sent[0]["json"]["message_thread_id"] == 5
 
 
-def test_telegram_reports_per_chat_errors(run_server, monkeypatch) -> None:
+def test_telegram_reports_per_chat_errors(run_server, telegram_config, monkeypatch) -> None:
     class FakeResponse:
         status_code = 400
         text = "Boom"
@@ -445,30 +490,31 @@ def test_telegram_reports_per_chat_errors(run_server, monkeypatch) -> None:
         bridge.requests, "post", lambda url, **kw: FakeResponse()
     )
 
-    server = run_server()
+    server = run_server(config_path=telegram_config)
     status, payload = server.post(
-        "/api/telegram",
-        body={"token": "t", "chat_ids": ["x"], "text": "hi"},
-        headers={"X-JSR-Bridge": "1"},
+        "/api/telegram", body={"text": "hi"}, headers={"X-JSR-Bridge": "1"}
     )
 
     assert status == 502
     assert payload["ok"] is False
     assert payload["delivered"] == []
-    assert payload["errors"][0]["chat_id"] == "x"
+    assert payload["errors"][0]["chat_id"] == "11"
     assert payload["errors"][0]["error"] == "chat not found"
 
 
-def test_telegram_rejects_non_numeric_topic(run_server) -> None:
-    server = run_server()
+def test_telegram_rejects_non_numeric_topic(run_server, telegram_config) -> None:
+    server = run_server(config_path=telegram_config)
     status, payload = server.post(
         "/api/telegram",
-        body={"token": "t", "chat_ids": ["x"], "text": "hi", "topic_id": "not-a-number"},
+        body={"text": "hi", "topic_id": "not-a-number"},
         headers={"X-JSR-Bridge": "1"},
     )
     # No chat actually delivered, so the run is a bad gateway with an error entry.
     assert status == 502
-    assert payload["errors"] == [{"chat_id": "x", "error": "topic id must be a number"}]
+    assert payload["errors"] == [
+        {"chat_id": "11", "error": "topic id must be a number"},
+        {"chat_id": "22", "error": "topic id must be a number"},
+    ]
 
 
 # --------------------------------------------------------------------------

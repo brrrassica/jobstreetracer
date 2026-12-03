@@ -216,17 +216,28 @@ class BridgeHandler(SimpleHTTPRequestHandler):
         self._json(HTTPStatus.OK, {"ok": True, "summary": summary.to_dict()})
 
     def _telegram(self, body: dict[str, Any]) -> None:
-        token = str(body.get("token") or "").strip()
-        chat_ids = body.get("chat_ids") or []
+        # The bot token and chat ids come from the local config only. Trusting
+        # caller-supplied values would turn this endpoint into an
+        # unauthenticated Telegram relay for any web page.
+        try:
+            config = load_config(self.state.config_path)
+        except ConfigError as exc:
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": f"Telegram not configured: {exc}"},
+            )
+            return
+        token = config.telegram_bot_token
+        chat_ids = list(config.telegram_chat_ids)
         text = str(body.get("text") or "")
-        topic_id = str(body.get("topic_id") or "").strip()
-        if isinstance(chat_ids, str):
-            chat_ids = [chat_ids]
-        chat_ids = [str(item).strip() for item in chat_ids if str(item).strip()]
-        if not token or not chat_ids or not text:
+        topic_id = str(body.get("topic_id") or "").strip() or config.telegram_topic_id
+        if not config.telegram_enabled or not text:
             self._json(
                 HTTPStatus.BAD_REQUEST,
-                {"error": "token, chat_ids and text are required"},
+                {
+                    "error": "text is required and Telegram must be configured "
+                    "(TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID in .env)"
+                },
             )
             return
         delivered: list[str] = []

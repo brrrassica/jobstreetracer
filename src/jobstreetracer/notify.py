@@ -16,7 +16,9 @@ from .models import Job
 log = logging.getLogger(__name__)
 
 TELEGRAM_API = "https://api.telegram.org"
-MAX_MESSAGE_CHARS = 3800
+# Telegram applies its 4096 limit to the UTF-8 byte length *after* entity
+# parsing; keep ~300 bytes of headroom for the post-parse size.
+MAX_MESSAGE_BYTES = 3800
 
 
 class NotificationError(RuntimeError):
@@ -60,11 +62,27 @@ def _plain_block(job: Job) -> str:
     return "\n".join(lines)
 
 
+def _byte_size(text: str) -> int:
+    """Post-parse UTF-8 byte size, matching how Telegram counts message length."""
+    return len(html.unescape(text).encode("utf-8"))
+
+
 def _truncate_plain(text: str, limit: int) -> str:
-    """Truncate escaped plain text to `limit` chars without splitting an entity."""
-    if len(text) <= limit:
+    """Truncate escaped plain text to at most `limit` post-parse bytes."""
+    if limit < 4:
+        return ""
+    if _byte_size(text) <= limit:
         return text
-    cut = text[: max(0, limit - 1)]
+    # Escaped text never parses bigger, so binary-searching the escaped prefix
+    # is conservative; reserve 3 bytes for the ellipsis.
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if _byte_size(text[:mid]) <= limit - 3:
+            low = mid
+        else:
+            high = mid - 1
+    cut = text[:low]
     ampersand = cut.rfind("&")
     if ampersand > cut.rfind(";"):
         cut = cut[:ampersand]
@@ -75,11 +93,13 @@ def build_messages(
     jobs: Iterable[Job],
     *,
     header: str | None = None,
-    max_chars: int = MAX_MESSAGE_CHARS,
+    max_bytes: int = MAX_MESSAGE_BYTES,
 ) -> list[tuple[str, list[str]]]:
     """Group jobs into Telegram-sized HTML messages.
 
-    Returns (message_text, job_ids) pairs so callers can mark only delivered jobs.
+    Sizing is measured in post-parse UTF-8 bytes (Telegram's own limit),
+    not escaped character counts. Returns (message_text, job_ids) pairs so
+    callers can mark only delivered jobs.
     """
     job_list = list(jobs)
     if not job_list:
@@ -92,19 +112,22 @@ def build_messages(
     for job in job_list:
         block = _job_block(job)
         separator = "\n\n" if current else ""
-        if len(current) + len(separator) + len(block) > max_chars and current_ids:
+        if (
+            _byte_size(current) + _byte_size(separator) + _byte_size(block) > max_bytes
+            and current_ids
+        ):
             messages.append((current, current_ids))
             current = "<b>JobStreetracer</b> · continued"
             current_ids = []
             separator = "\n\n"
-        available = max_chars - len(current) - len(separator)
-        if len(block) > available:
+        available = max_bytes - _byte_size(current) - _byte_size(separator)
+        if _byte_size(block) > available:
             # Don't slice HTML: a cut inside a tag or entity makes the whole
             # message unparseable for Telegram. Emit a markup-free block
             # (title + URL) truncated safely instead.
             plain = _plain_block(job)
-            plain_limit = available - (len(separator) if current else 0)
-            block = _truncate_plain(plain, max(0, plain_limit - 1))
+            plain_limit = available - (_byte_size(separator) if current else 0)
+            block = _truncate_plain(plain, max(0, plain_limit))
         current += separator + block
         current_ids.append(job.id)
 
@@ -150,6 +173,13 @@ class TelegramNotifier:
             raise NotificationError(
                 "Telegram is not configured: set TELEGRAM_BOT_TOKEN and "
                 "TELEGRAM_CHAT_ID (or TELEGRAM_CHAT_IDS) in .env"
+            )
+        if self.topic_id and not self.topic_id.isdigit():
+            # Validate before sending so a bad TELEGRAM_TOPIC_ID surfaces as a
+            # clean NotificationError (recorded by the runner) instead of a raw
+            # ValueError that aborts the run after scraping succeeded.
+            raise NotificationError(
+                f"TELEGRAM_TOPIC_ID must be a number, got {self.topic_id!r}"
             )
 
         result = NotificationResult()

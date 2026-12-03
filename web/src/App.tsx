@@ -457,12 +457,24 @@ export default function App() {
       if (result.errors.length > 0) {
         notify(`Telegram: ${result.errors.map((item) => item.error).join("; ")}`, true);
       } else {
+        // Mirror the CLI's mark_notified: clear the new flag for delivered
+        // listings so the FAB badge doesn't invite a duplicate re-send.
+        const now = new Date().toISOString();
+        for (const job of jobs) {
+          if (job.isNew) {
+            updateJob({
+              ...job,
+              isNew: false,
+              tracking: { ...job.tracking, seen: true, updatedAt: now },
+            });
+          }
+        }
         notify(`Sent ${jobs.length} listing(s) to ${result.delivered.length} chat(s).`);
       }
     } catch (error) {
       notify(error instanceof Error ? error.message : String(error), true);
     }
-  }, [notify]);
+  }, [notify, updateJob]);
 
   const selected = useMemo(
     () => snapshot?.jobs.find((job) => job.id === selectedId) ?? null,
