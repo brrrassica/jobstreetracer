@@ -118,6 +118,81 @@ def test_command_string_posix_quoting(monkeypatch) -> None:
     assert setup.command_string(cmd) == "python3 -m pkg --msg 'a b'"
 
 
+def _desktop_exec_split(line: str) -> list[str]:
+    """Tokenize an Exec value per the Desktop Entry Specification."""
+    args: list[str] = []
+    cur: list[str] = []
+    quoted = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and i + 1 < len(line):
+            cur.append(line[i + 1])
+            i += 2
+            continue
+        if ch == '"':
+            quoted = not quoted
+            i += 1
+            continue
+        if ch.isspace() and not quoted:
+            if cur:
+                args.append("".join(cur))
+                cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    if cur or quoted:
+        args.append("".join(cur))
+    return args
+
+
+def test_desktop_exec_string_quotes_spaces_and_specials() -> None:
+    cmd = [
+        "/home/sam/My Projects/.venv/bin/python",
+        "-m",
+        "jobstreetracer.bridge",
+        "--msg",
+        'say "hi" $now',
+    ]
+    line = setup._desktop_exec_string(cmd)
+    assert "My Projects" in line
+    args = _desktop_exec_split(line)
+    assert args[0] == "/home/sam/My Projects/.venv/bin/python"
+    assert args[4] == 'say "hi" $now'
+
+
+def test_desktop_exec_string_escapes_percent() -> None:
+    line = setup._desktop_exec_string(["python3", "--pct", "50%"])
+    assert "50%%" in line
+    # Field-code expansion turns %% back into a literal %.
+    assert _desktop_exec_split(line.replace("%%", "%"))[2] == "50%"
+
+
+def test_write_linux_desktop_exec_survives_spaces_in_root(
+    linux_env: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """A checkout path with spaces must tokenize back to the original command."""
+    root = tmp_path / "My Projects" / "jobstreetracer"
+    root.mkdir(parents=True)
+    cmd = setup.resolve_bridge_command(
+        root=root,
+        config_path=root / "config.toml",
+        static_dir=root / "web" / "dist",
+        host="127.0.0.1",
+        port=8765,
+    )
+    setup._write_linux_desktop(cmd)
+    desktop = linux_env / "autostart" / setup.LINUX_DESKTOP_ID
+    content = desktop.read_text(encoding="utf-8")
+    exec_value = next(
+        line[len("Exec="):] for line in content.splitlines() if line.startswith("Exec=")
+    )
+    assert _desktop_exec_split(exec_value) == cmd
+    # Single-quote shell quoting must not appear in a Desktop Entry Exec line.
+    assert "'" not in exec_value
+
+
 # --------------------------------------------------------------------------
 # Autostart state machine (linux-login via .desktop)
 # --------------------------------------------------------------------------

@@ -9,6 +9,7 @@ install is explicitly requested.
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -90,6 +91,25 @@ def command_string(cmd: list[str]) -> str:
     if os.name == "nt":
         return subprocess.list2cmdline(cmd)
     return shlex.join(cmd)
+
+
+# Desktop Entry Exec quoting: unlike shlex, the Desktop Entry Specification
+# does not honor single quotes; arguments are split on whitespace and quoted
+# with double quotes plus backslash escapes, and a literal % is written %%.
+_DESKTOP_EXEC_SPECIAL = re.compile(r"[\s\"'\\><~|&;$*?`()]")
+
+
+def _desktop_exec_string(cmd: list[str]) -> str:
+    parts: list[str] = []
+    for arg in cmd:
+        escaped = arg.replace("%", "%%")
+        if _DESKTOP_EXEC_SPECIAL.search(arg):
+            escaped = escaped.replace("\\", "\\\\").replace('"', '\\"')
+            escaped = escaped.replace("`", "\\`").replace("$", "\\$")
+            parts.append(f'"{escaped}"')
+        else:
+            parts.append(escaped)
+    return " ".join(parts)
 
 
 def _linux_desktop_path() -> Path:
@@ -214,7 +234,7 @@ def autostart_status(*, root: Path | None = None) -> AutostartState:
 def _write_linux_desktop(cmd: list[str]) -> Path:
     path = _linux_desktop_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    exec_line = command_string(cmd)
+    exec_line = _desktop_exec_string(cmd)
     content = (
         "[Desktop Entry]\n"
         "Type=Application\n"
