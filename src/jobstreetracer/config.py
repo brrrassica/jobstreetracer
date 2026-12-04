@@ -235,7 +235,7 @@ def search_to_toml(search: SearchConfig) -> str:
 
 
 def update_searches(
-    config_path: str | Path, searches: list[dict[str, Any]]
+    config_path: str | Path | None, searches: list[dict[str, Any]]
 ) -> list[SearchConfig]:
     """Replace the [[search]] blocks in config.toml with the given searches.
 
@@ -254,7 +254,12 @@ def update_searches(
     if not parsed:
         raise ConfigError("no valid [[search]] blocks provided")
 
-    path = Path(config_path).expanduser().resolve()
+    configured = (
+        config_path
+        or os.environ.get("JOBSTREETRACER_CONFIG")
+        or DEFAULT_CONFIG_NAME
+    )
+    path = Path(configured).expanduser().resolve()
     if not path.exists():
         raise ConfigError(f"config not found: {path}")
     text = path.read_text(encoding="utf-8")

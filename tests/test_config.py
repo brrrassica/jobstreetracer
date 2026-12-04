@@ -170,3 +170,12 @@ def test_default_config_template_has_no_example_search(tmp_path) -> None:
         for key in monkeypatch_env:
             os.environ.pop(key, None)
     assert config.searches == []
+
+
+def test_update_searches_resolves_none_like_load_config(tmp_path, monkeypatch) -> None:
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[app]\nlocale = "en-ID"\n\n[[search]]\nname = "old"\nkeywords = "x"\n', encoding="utf-8")
+    monkeypatch.setenv("JOBSTREETRACER_CONFIG", str(cfg))
+    parsed = update_searches(None, [{"name": "New", "keywords": "k"}])
+    assert [s.name for s in parsed] == ["New"]
+    assert 'name = "New"' in cfg.read_text(encoding="utf-8")
