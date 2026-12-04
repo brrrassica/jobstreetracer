@@ -193,6 +193,82 @@ def test_write_linux_desktop_exec_survives_spaces_in_root(
     assert "'" not in exec_value
 
 
+def _systemd_exec_split(line: str) -> list[str]:
+    """Tokenize an ExecStart value per systemd.syntax quoting rules."""
+    args: list[str] = []
+    cur: list[str] = []
+    quoted = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and i + 1 < len(line):
+            cur.append(line[i + 1])
+            i += 2
+            continue
+        if ch == '"':
+            quoted = not quoted
+            i += 1
+            continue
+        if ch.isspace() and not quoted:
+            if cur:
+                args.append("".join(cur))
+                cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    if cur or quoted:
+        args.append("".join(cur))
+    return args
+
+
+def test_systemd_exec_string_quotes_spaces_and_specials() -> None:
+    cmd = [
+        "/home/sam/My Projects/.venv/bin/python",
+        "-m",
+        "jobstreetracer.bridge",
+        "--msg",
+        'say "hi" $now',
+    ]
+    line = setup._systemd_exec_string(cmd)
+    assert "My Projects" in line
+    args = _systemd_exec_split(line)
+    # $$ is the systemd literal-$ escape; reverse it for comparison.
+    assert [a.replace("$$", "$") for a in args] == cmd
+
+
+def test_systemd_exec_string_escapes_percent() -> None:
+    line = setup._systemd_exec_string(["python3", "--pct", "50%"])
+    assert "50%%" in line
+    assert _systemd_exec_split(line.replace("%%", "%"))[2] == "50%"
+
+
+def test_write_linux_user_service_exec_survives_spaces_in_root(
+    linux_env: Path, tmp_path: Path
+) -> None:
+    """A checkout path with spaces must tokenize back to the original command."""
+    root = tmp_path / "My Projects" / "jobstreetracer"
+    root.mkdir(parents=True)
+    cmd = setup.resolve_bridge_command(
+        root=root,
+        config_path=root / "config.toml",
+        static_dir=root / "web" / "dist",
+        host="127.0.0.1",
+        port=8765,
+    )
+    setup._write_linux_user_service(cmd)
+    unit = linux_env / "systemd" / "user" / setup.LINUX_USER_UNIT
+    content = unit.read_text(encoding="utf-8")
+    exec_value = next(
+        line[len("ExecStart=") :]
+        for line in content.splitlines()
+        if line.startswith("ExecStart=")
+    )
+    assert [a.replace("$$", "$").replace("%%", "%") for a in _systemd_exec_split(exec_value)] == cmd
+    # shlex single-quote quoting must not appear in a systemd ExecStart line.
+    assert "'" not in exec_value
+
+
 # --------------------------------------------------------------------------
 # Autostart state machine (linux-login via .desktop)
 # --------------------------------------------------------------------------
@@ -308,6 +384,21 @@ def test_macos_autostart_roundtrip(tmp_path: Path, monkeypatch) -> None:
     setup.disable_autostart()
     assert not plist.exists()
     assert setup.autostart_status().enabled is False
+
+
+def test_macos_launch_agent_escapes_xml_in_args(tmp_path: Path, monkeypatch) -> None:
+    import plistlib
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    cmd = ["/opt/R&D/python", "-m", "jobstreetracer.bridge", "--msg", "a <b> & c"]
+    setup._write_macos_launch_agent(cmd)
+    plist_path = tmp_path / "Library" / "LaunchAgents" / setup.MACOS_PLIST
+    raw = plist_path.read_bytes()
+    parsed = plistlib.loads(raw)
+    assert parsed["ProgramArguments"] == cmd
 
 
 # --------------------------------------------------------------------------

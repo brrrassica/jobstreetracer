@@ -112,6 +112,26 @@ def _desktop_exec_string(cmd: list[str]) -> str:
     return " ".join(parts)
 
 
+# systemd ExecStart uses its own quoting (systemd.syntax): double or single
+# quotes, C-style escapes, and %%/$$ for literal % and $. It is not shell
+# quoting, so shlex.join is wrong here (it produces single-quoted strings
+# whose C escapes systemd would interpret).
+_SYSTEMD_EXEC_SPECIAL = re.compile(r"[\s\"'\\><~|&;$*?`()%!]")
+
+
+def _systemd_exec_string(cmd: list[str]) -> str:
+    parts: list[str] = []
+    for arg in cmd:
+        # Escape systemd specifiers (%) and environment expansion ($) first.
+        escaped = arg.replace("%", "%%").replace("$", "$$")
+        if _SYSTEMD_EXEC_SPECIAL.search(arg):
+            escaped = escaped.replace("\\", "\\\\").replace('"', '\\"')
+            parts.append(f'"{escaped}"')
+        else:
+            parts.append(escaped)
+    return " ".join(parts)
+
+
 def _linux_desktop_path() -> Path:
     base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     return base / "autostart" / LINUX_DESKTOP_ID
@@ -252,7 +272,7 @@ def _write_linux_desktop(cmd: list[str]) -> Path:
 def _write_linux_user_service(cmd: list[str]) -> Path:
     path = _linux_user_unit_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    exec_start = command_string(cmd)
+    exec_start = _systemd_exec_string(cmd)
     content = (
         "[Unit]\n"
         "Description=JobStreetracer localhost bridge\n"
@@ -298,7 +318,7 @@ def _write_windows_autostart(cmd: list[str]) -> Path:
     root = package_root()
     lines = [
         "@echo off",
-        f'cd /d "{root}"',
+        f'cd /d "{str(root).replace("%", "%%")}"',
         f'start "" /min {subprocess.list2cmdline(cmd)}',
         "",
     ]
@@ -313,7 +333,12 @@ def _write_windows_autostart(cmd: list[str]) -> Path:
 def _write_macos_launch_agent(cmd: list[str]) -> Path:
     plist = _mac_launch_agents_path()
     plist.parent.mkdir(parents=True, exist_ok=True)
-    args_xml = "".join(f"      <string>{part}</string>\n" for part in cmd)
+    args_xml = "".join(
+        "      <string>{}</string>\n".format(
+            part.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        )
+        for part in cmd
+    )
     content = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '

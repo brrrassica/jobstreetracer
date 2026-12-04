@@ -264,11 +264,10 @@ class BridgeHandler(SimpleHTTPRequestHandler):
                 "disable_web_page_preview": True,
             }
             if topic_id:
-                try:
-                    payload["message_thread_id"] = int(topic_id)
-                except ValueError:
+                if not topic_id.isdigit():
                     errors.append({"chat_id": chat_id, "error": "topic id must be a number"})
                     continue
+                payload["message_thread_id"] = int(topic_id)
             try:
                 response = requests.post(
                     f"{TELEGRAM_API}/bot{token}/sendMessage",
