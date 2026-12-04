@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
@@ -27,6 +29,7 @@ class SearchOutcome:
     seeded: int = 0
     enriched: int = 0
     errors: int = 0
+    error: str = ""
 
 
 @dataclass
@@ -67,6 +70,25 @@ def write_snapshot(jobs: Iterable[Job], output_dir: Path, started_at: str) -> Pa
     return path
 
 
+def _age_days(job: Job, now: datetime) -> float | None:
+    """Job age in days from listing_date, falling back to posted_display."""
+    raw = (job.listing_date or "").strip()
+    if raw:
+        try:
+            listed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return (now - listed).total_seconds() / 86_400
+        except ValueError:
+            pass
+    display = (job.posted_display or job.listing_date_display or "").strip().lower()
+    match = re.match(r"(\d+)\+?\s*d", display)
+    if match:
+        return float(int(match.group(1)))
+    match = re.match(r"(\d+)\+?\s*h", display)
+    if match:
+        return int(match.group(1)) / 24
+    return None  # unknown age: keep rather than guess
+
+
 def scrape_search(
     client: JobStreetClient,
     store: JobStore,
@@ -80,6 +102,7 @@ def scrape_search(
     outcome = SearchOutcome(name=search.name)
     enrich = search.enrich if enrich is None else enrich
     pages = max_pages or search.max_pages
+    now = datetime.now(timezone.utc)
 
     jobs_by_id: dict[str, Job] = {}
     try:
@@ -99,7 +122,21 @@ def scrape_search(
                 jobs_by_id[job.id] = job
     except Exception as exc:
         outcome.errors += 1
+        outcome.error = str(exc)
         log.error("[%s] search failed: %s", search.name, exc)
+
+    # The API matches keywords loosely and its daterange filter is only an
+    # upper bound, so enforce the configured max age here: anything older
+    # never enters the cache or the notifications.
+    if search.daterange:
+        stale_ids = {
+            job.id
+            for job in jobs_by_id.values()
+            if (age := _age_days(job, now)) is not None and age > search.daterange
+        }
+        for job_id in stale_ids:
+            log.debug("[%s] dropping %s: older than %sd", search.name, job_id, search.daterange)
+            jobs_by_id.pop(job_id, None)
 
     jobs = list(jobs_by_id.values())
     outcome.scanned = len(jobs)
@@ -246,6 +283,11 @@ def run_once(
                 summary.snapshots.append(str(snapshot))
         elif all_jobs:
             log.info("no new jobs; snapshot skipped")
+
+        if not dry_run and config.prune_after_days > 0:
+            pruned = store.prune_stale(config.prune_after_days)
+            if pruned:
+                log.info("pruned %s listing(s) not seen in %sd", pruned, config.prune_after_days)
 
         if no_notify:
             log.info("notifications disabled (--no-notify); jobs stay pending")

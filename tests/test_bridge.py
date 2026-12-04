@@ -274,6 +274,52 @@ def test_unknown_post_endpoint_is_404(run_server) -> None:
 # --------------------------------------------------------------------------
 # /api/refresh
 # --------------------------------------------------------------------------
+def test_refresh_syncs_pwa_searches_into_config(run_server, tmp_path, monkeypatch) -> None:
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[app]\nlocale = "en-ID"\n\n[[search]]\nname = "old"\nkeywords = "old kw"\n', encoding="utf-8")
+    monkeypatch.setattr(bridge, "run_once", lambda *a, **k: FakeSummary())
+
+    server = run_server(config_path=cfg)
+    status, payload = server.post(
+        "/api/refresh",
+        body={
+            "searches": [
+                {
+                    "name": "IoT Jobs",
+                    "keywords": "IoT",
+                    "where": "Jakarta",
+                    "sort": "ListedDate",
+                    "daterange": 3,
+                    "page_size": 30,
+                    "max_pages": 3,
+                    "enrich": True,
+                    "enabled": True,
+                    "notify_on_first_run": False,
+                }
+            ]
+        },
+        headers={"X-JSR-Bridge": "1"},
+    )
+    assert status == 200
+    text = cfg.read_text(encoding="utf-8")
+    assert 'name = "IoT Jobs"' in text
+    assert '"old"' not in text
+    assert 'name = "old"' not in text
+
+
+def test_refresh_rejects_empty_searches(run_server, tmp_path, monkeypatch) -> None:
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[[search]]\nname = "keep"\nkeywords = "k"\n', encoding="utf-8")
+    monkeypatch.setattr(bridge, "run_once", lambda *a, **k: FakeSummary())
+    server = run_server(config_path=cfg)
+    status, payload = server.post(
+        "/api/refresh", body={"searches": []}, headers={"X-JSR-Bridge": "1"}
+    )
+    assert status == 400
+    assert "empty" in payload["error"]
+    assert 'name = "keep"' in cfg.read_text(encoding="utf-8")
+
+
 def test_refresh_runs_once(run_server, monkeypatch) -> None:
     captured: dict[str, Any] = {}
 

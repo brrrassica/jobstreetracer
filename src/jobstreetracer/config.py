@@ -105,6 +105,7 @@ class AppConfig:
     output_dir: Path = Path("data")
     db_path: Path = Path("data/jobs.db")
     notify_max_jobs: int = 40
+    prune_after_days: int = 14
     schedule: str = "*/15 * * * *"
     timezone: str = "Asia/Jakarta"
     notify_on_first_run: bool = False
@@ -184,6 +185,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         output_dir=output_dir,
         db_path=db_path,
         notify_max_jobs=max(1, int(app.get("notify_max_jobs", 40))),
+        prune_after_days=max(0, int(app.get("prune_after_days", 14))),
         schedule=os.environ.get("JOBSTREETRACER_SCHEDULE")
         or str(app.get("schedule") or "*/15 * * * *"),
         timezone=os.environ.get("JOBSTREETRACER_TIMEZONE")
@@ -192,6 +194,67 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         telegram_chat_ids=parse_chat_ids(raw_chat_ids),
         telegram_topic_id=os.environ.get("TELEGRAM_TOPIC_ID", "").strip(),
     )
+
+
+def _toml_str(value: str) -> str:
+    import json
+
+    return json.dumps(value, ensure_ascii=False)
+
+
+def search_to_toml(search: SearchConfig) -> str:
+    lines = [
+        "[[search]]",
+        f"name = {_toml_str(search.name)}",
+        f"keywords = {_toml_str(search.keywords)}",
+        f"where = {_toml_str(search.where)}",
+        f"sort = {_toml_str(search.sort)}",
+    ]
+    if search.daterange:
+        lines.append(f"daterange = {search.daterange}")
+    if search.worktype:
+        lines.append(f"worktype = {_toml_str(search.worktype)}")
+    lines.append(f"page_size = {search.page_size}")
+    lines.append(f"max_pages = {search.max_pages}")
+    if search.max_jobs:
+        lines.append(f"max_jobs = {search.max_jobs}")
+    lines.append(f"enrich = {str(search.enrich).lower()}")
+    lines.append(f"enabled = {str(search.enabled).lower()}")
+    if search.notify_on_first_run:
+        lines.append("notify_on_first_run = true")
+    return "\n".join(lines) + "\n"
+
+
+def update_searches(
+    config_path: str | Path, searches: list[dict[str, Any]]
+) -> list[SearchConfig]:
+    """Replace the [[search]] blocks in config.toml with the given searches.
+
+    Everything before the first [[search]] block (the [app] section and any
+    comments) is preserved verbatim. An empty search list is rejected so a
+    broken client cannot wipe the config.
+    """
+    if not isinstance(searches, list) or not searches:
+        raise ConfigError("refusing to update config with an empty search list")
+    parsed: list[SearchConfig] = []
+    for item in searches:
+        if isinstance(item, dict):
+            config = SearchConfig.from_dict(item)
+            if config.name:
+                parsed.append(config)
+    if not parsed:
+        raise ConfigError("no valid [[search]] blocks provided")
+
+    path = Path(config_path).expanduser().resolve()
+    if not path.exists():
+        raise ConfigError(f"config not found: {path}")
+    text = path.read_text(encoding="utf-8")
+    cutoff = text.find("[[search]]")
+    prefix = text[:cutoff] if cutoff != -1 else text
+    prefix = prefix.rstrip("\n")
+    body = "".join(search_to_toml(search) for search in parsed)
+    path.write_text((prefix + "\n\n" + body) if prefix else body, encoding="utf-8")
+    return parsed
 
 
 def write_default_config(path: str | Path, *, force: bool = False) -> Path:

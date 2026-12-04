@@ -8,7 +8,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Iterable
 
-from .models import Job, utc_now
+from .models import Job, utc_now, utc_now_minus
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -323,6 +323,21 @@ class JobStore:
                 "UPDATE jobs SET notified_at = ? WHERE id = ?",
                 [(now, job_id) for job_id in ids],
             )
+
+    def prune_stale(self, days: int) -> int:
+        """Delete listings not seen in any search for `days` days.
+
+        Keeps the cache from accumulating listings whose search was removed
+        from the config or that JobStreet no longer returns.
+        """
+        if days <= 0:
+            return 0
+        cutoff = utc_now_minus(days)
+        with self.conn:
+            cursor = self.conn.execute(
+                "DELETE FROM jobs WHERE last_seen < ?", (cutoff,)
+            )
+            return cursor.rowcount
 
     def get_search_state(self, name: str) -> dict[str, Any] | None:
         row = self.conn.execute(

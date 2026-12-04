@@ -133,6 +133,8 @@ export interface MergeOptions {
   importSearches?: boolean;
   markNew?: boolean;
   baseline?: boolean;
+  /** Drop local jobs absent from the feed whose lastSeen is older than this many days. */
+  pruneStaleDays?: number;
 }
 
 export function parseFeedPayload(input: unknown): FeedPayload {
@@ -194,9 +196,18 @@ export function mergeFeed(
     }
     jobs.push(job);
   }
-  // Keep local jobs that the feed did not include (older snapshots, manual imports).
+  // Keep local jobs that the feed did not include (older snapshots, manual
+  // imports), unless they have gone stale and pruning is enabled.
+  const staleCutoff = options.pruneStaleDays
+    ? Date.now() - options.pruneStaleDays * 86_400_000
+    : null;
   for (const job of existingJobs) {
-    if (!seenIds.has(job.id)) jobs.push(job);
+    if (seenIds.has(job.id)) continue;
+    if (staleCutoff !== null) {
+      const seenAt = Date.parse(job.lastSeen || job.firstSeen || "");
+      if (Number.isNaN(seenAt) || seenAt < staleCutoff) continue;
+    }
+    jobs.push(job);
   }
 
   const existingByName = new Map(existingSearches.map((search) => [search.name, search]));

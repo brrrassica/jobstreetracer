@@ -100,6 +100,24 @@ describe("feed parsing and merging", () => {
     expect(result.jobs.map((item) => item.id).sort()).toEqual(["1", "2"]);
   });
 
+  it("prunes stale local jobs missing from the feed when asked", () => {
+    const stale = job("stale", { lastSeen: "2026-11-01T00:00:00Z" });
+    const recent = job("recent", { lastSeen: new Date().toISOString() });
+    const result = mergeFeed(
+      { jobs: [{ id: "recent" }] },
+      [stale, recent],
+      [search],
+      { pruneStaleDays: 14 },
+    );
+    expect(result.jobs.map((item) => item.id)).toEqual(["recent"]);
+  });
+
+  it("prunes local jobs with unparseable lastSeen when asked", () => {
+    const broken = job("broken", { lastSeen: "", firstSeen: "" });
+    const result = mergeFeed({ jobs: [] }, [broken], [search], { pruneStaleDays: 14 });
+    expect(result.jobs).toEqual([]);
+  });
+
   it("imports searches only when asked or when empty", () => {
     const withSearches = mergeFeed({ jobs: [], searches: [{ name: "x", keywords: "x" }] }, [job("1")], [search]);
     expect(withSearches.searches.map((item) => item.name)).toEqual(["test"]);

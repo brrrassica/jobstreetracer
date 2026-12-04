@@ -31,7 +31,7 @@ from urllib.parse import unquote, urlparse
 from curl_cffi import requests
 
 from . import __version__
-from .config import ConfigError, load_config
+from .config import ConfigError, load_config, update_searches
 from .publish import build_feed
 from .runner import run_once
 from . import setup as bridge_setup
@@ -179,6 +179,20 @@ class BridgeHandler(SimpleHTTPRequestHandler):
                 )
                 return
             search = search or None
+
+        # The PWA is the editor for searches: sync its saved searches into
+        # config.toml so a refresh always runs what the user configured there.
+        searches_payload = body.get("searches")
+        if searches_payload is not None:
+            try:
+                update_searches(self.state.config_path, searches_payload)
+            except ConfigError as exc:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            except Exception as exc:
+                log.exception("failed to write searches to config")
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                return
 
         max_pages = body.get("max_pages")
         if max_pages is not None:

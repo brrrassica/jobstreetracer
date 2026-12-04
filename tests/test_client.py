@@ -36,3 +36,43 @@ def test_iter_search_dedupes_across_pages() -> None:
     client.search = fake_search  # type: ignore[method-assign]
     jobs = [job for result in client.iter_search("x", max_pages=2) for job in result.jobs]
     assert [job.id for job in jobs] == ["1", "2", "3"]
+
+
+def test_search_normalizes_sort_and_daterange() -> None:
+    """The API silently ignores invalid sortmode/daterange values, so the
+    client must normalize them to what /jobsearch/v5 actually supports."""
+    client = JobStreetClient(delay_seconds=0)
+    captured: list[dict] = []
+
+    def fake_request(method, url, *, params=None, **kwargs):
+        captured.append(params)
+        return type("R", (), {"json": lambda self: {"data": [], "totalCount": 0}})()
+
+    client._request = fake_request  # type: ignore[method-assign]
+    client.search("IoT", sort="ListedDate", daterange=30)
+    client.search("IoT", sort="Relevance", daterange=3)
+    client.search("IoT", sort="garbage", daterange=5)
+    client.search("IoT", sort=None, daterange=90)
+
+    assert captured[0]["sortmode"] == "ListedDate"
+    assert captured[0]["daterange"] == 31  # 30 unsupported -> widest valid
+    assert captured[1]["sortmode"] == "KeywordRelevance"
+    assert captured[1]["daterange"] == 3
+    assert captured[2]["sortmode"] == "garbage"  # unknown values pass through
+    assert captured[2]["daterange"] == 7
+    assert "sortmode" not in captured[3]
+    assert captured[3]["daterange"] == 31
+
+
+def test_normalize_daterange_helpers() -> None:
+    from jobstreetracer.client import normalize_daterange, normalize_sort
+
+    assert normalize_daterange(None) is None
+    assert normalize_daterange(0) is None
+    assert normalize_daterange(2) == 3
+    assert normalize_daterange(1) == 1
+    assert normalize_daterange(31) == 31
+    assert normalize_daterange(100) == 31
+    assert normalize_sort("Listed date") == "Listed date"  # unknown passthrough
+    assert normalize_sort("") is None
+    assert normalize_sort(None) is None

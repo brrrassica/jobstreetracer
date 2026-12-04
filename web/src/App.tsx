@@ -49,6 +49,24 @@ function parseView(): View {
   return VIEWS.includes(view) ? view : "dashboard";
 }
 
+function searchToPayload(search: Search): Record<string, unknown> {
+  // snake_case keys matching config.toml's [[search]] blocks
+  return {
+    name: search.name,
+    keywords: search.keywords,
+    where: search.where,
+    sort: search.sort,
+    daterange: search.daterange,
+    worktype: search.worktype,
+    page_size: search.pageSize,
+    max_pages: search.maxPages,
+    max_jobs: search.maxJobs,
+    enrich: search.enrich,
+    enabled: search.enabled,
+    notify_on_first_run: search.notifyOnFirstRun,
+  };
+}
+
 function effectiveFeedUrl(settings: SettingsValue): string {
   const feed = settings.feedUrl.trim();
   if (feed) return feed;
@@ -141,13 +159,17 @@ export default function App() {
   }, []);
 
   const applyPayload = useCallback(
-    async (payload: FeedPayload, options: { importSearches?: boolean; silent?: boolean }) => {
+    async (
+      payload: FeedPayload,
+      options: { importSearches?: boolean; silent?: boolean; pruneStaleDays?: number },
+    ) => {
       const current = snapshotRef.current;
       if (!current) return { added: 0, updated: 0 };
       const baselineDone = await getMeta("feedBaseline");
       const merged = mergeFeed(payload, current.jobs, current.searches, {
         importSearches: options.importSearches,
         baseline: !baselineDone,
+        pruneStaleDays: options.pruneStaleDays,
       });
       const runMap = new Map<string, Run>([...current.runs, ...merged.runs].map((run) => [run.key, run]));
       const runs = [...runMap.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, 50);
@@ -194,10 +216,15 @@ export default function App() {
     async (url: string, options: { importSearches?: boolean; silent?: boolean }) => {
       const text = await fetchFeedText(url);
       const payload = parseFeedText(text);
+      // The bridge feed mirrors the CLI's whole cache; anything it has not
+      // seen for two weeks is gone from the store, so drop it locally too.
+      const bridge = snapshotRef.current ? bridgeUrl(snapshotRef.current.settings) : "";
+      const pruneStaleDays = bridge && url.startsWith(bridge) ? 14 : undefined;
       return applyPayload(payload, {
         importSearches:
           options.importSearches ?? snapshotRef.current?.settings.mirrorSearches ?? false,
         silent: options.silent,
+        pruneStaleDays,
       });
     },
     [applyPayload],
@@ -256,16 +283,32 @@ export default function App() {
       const response = await fetch(`${bridge}/api/refresh`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-JSR-Bridge": "1" },
-        body: JSON.stringify({}),
+        // Sync the PWA's saved searches into the bridge's config.toml so the
+        // scraper always runs what was edited here.
+        body: JSON.stringify({ searches: current.searches.map(searchToPayload) }),
       });
       const data = (await response.json().catch(() => ({}))) as {
         error?: string;
-        summary?: { new_jobs?: number; scanned?: number };
+        summary?: {
+          new_jobs?: number;
+          scanned?: number;
+          searches?: { name: string; errors: number; error: string }[];
+        };
       };
       if (!response.ok) throw new Error(data.error || `Bridge returned HTTP ${response.status}.`);
       await processFeed(effectiveFeedUrl(current.settings) || `${bridge}/api/feed`, {});
       if (data.summary) {
-        notify(`Scrape finished: scanned ${data.summary.scanned ?? 0}, new ${data.summary.new_jobs ?? 0}.`);
+        const failed = (data.summary.searches ?? []).filter((item) => item.errors > 0);
+        if (failed.length > 0) {
+          notify(
+            `Scrape failed for ${failed
+              .map((item) => `${item.name}: ${item.error || "unknown error"}`)
+              .join("; ")}`,
+            true,
+          );
+        } else {
+          notify(`Scrape finished: scanned ${data.summary.scanned ?? 0}, new ${data.summary.new_jobs ?? 0}.`);
+        }
       }
     } catch (error) {
       await recordSyncError(error);

@@ -23,6 +23,34 @@ BASE_URL = "https://id.jobstreet.com"
 SEARCH_PATH = "/api/jobsearch/v5/search"
 MAX_PAGE_SIZE = 100
 
+# The API silently ignores unknown sortmode/daterange values, which used to
+# make searches return loosely-matched jobs of any age. Only these are valid:
+SUPPORTED_DATERANGES = (1, 3, 7, 31)
+SORT_MODES = {
+    "relevance": "KeywordRelevance",
+    "keywordrelevance": "KeywordRelevance",
+    "listeddate": "ListedDate",
+    "date": "ListedDate",
+    "listingsage": "ListedDate",
+}
+
+
+def normalize_sort(sort: str | None) -> str | None:
+    """Map human sort names to the API's sortmode values."""
+    if not sort:
+        return None
+    return SORT_MODES.get(sort.strip().lower(), sort.strip())
+
+
+def normalize_daterange(days: int | None) -> int | None:
+    """Clamp a max-age in days to the closest supported daterange filter."""
+    if days is None or days <= 0:
+        return None
+    for supported in SUPPORTED_DATERANGES:
+        if days <= supported:
+            return supported
+    return SUPPORTED_DATERANGES[-1]
+
 
 class JobStreetError(RuntimeError):
     pass
@@ -177,10 +205,10 @@ class JobStreetClient:
         }
         if where:
             params["where"] = where
-        if sort:
-            params["sortmode"] = sort
+        if normalize_sort(sort):
+            params["sortmode"] = normalize_sort(sort)
         if daterange:
-            params["daterange"] = int(daterange)
+            params["daterange"] = normalize_daterange(daterange)
         if worktype:
             params["worktype"] = worktype
         if extra:

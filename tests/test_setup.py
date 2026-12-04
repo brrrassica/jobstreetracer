@@ -335,6 +335,10 @@ def test_setup_status_reports_discovered_state(tmp_path: Path, monkeypatch) -> N
     monkeypatch.delenv("JOBSTREETRACER_CONFIG", raising=False)
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(setup.shutil, "which", lambda name: None)
+    # Isolate from the real ~/.config/autostart, which may contain a live entry.
+    xdg = tmp_path / "xdg"
+    xdg.mkdir()
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
 
     cfg = tmp_path / "config.toml"
     cfg.write_text("[app]\n", encoding="utf-8")

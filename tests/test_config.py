@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from jobstreetracer.config import load_config
+from jobstreetracer.config import load_config, update_searches
 
 
 def test_load_config_resolves_paths_and_search(tmp_path, monkeypatch) -> None:
@@ -71,3 +71,65 @@ keywords = "python"
     config = load_config(cfg)
     assert config.telegram_chat_ids == ["111", "222", "333"]
     assert config.telegram_enabled is False  # no token set
+
+
+def test_update_searches_rewrites_search_blocks_only(tmp_path) -> None:
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        '[app]\nlocale = "en-ID"\n# keep this comment\n\n'
+        '[[search]]\nname = "old"\nkeywords = "old"\nsort = "Relevance"\n',
+        encoding="utf-8",
+    )
+    parsed = update_searches(
+        cfg,
+        [
+            {
+                "name": "IoT Jobs",
+                "keywords": "IoT",
+                "where": "Jakarta",
+                "sort": "ListedDate",
+                "daterange": 3,
+                "page_size": 30,
+                "max_pages": 3,
+                "enrich": True,
+                "enabled": True,
+            }
+        ],
+    )
+    assert parsed[0].name == "IoT Jobs"
+
+    from jobstreetracer.config import load_config
+
+    monkeypatch_env = {
+        "JOBSTREETRACER_OUTPUT_DIR": str(tmp_path / "out"),
+        "JOBSTREETRACER_DB": str(tmp_path / "db.sqlite"),
+    }
+    import os
+
+    for key, value in monkeypatch_env.items():
+        os.environ[key] = value
+    try:
+        config = load_config(cfg)
+    finally:
+        for key in monkeypatch_env:
+            os.environ.pop(key, None)
+    assert [s.name for s in config.searches] == ["IoT Jobs"]
+    assert config.searches[0].keywords == "IoT"
+    assert config.searches[0].daterange == 3
+
+    text = cfg.read_text(encoding="utf-8")
+    assert "# keep this comment" in text  # [app] section preserved
+    assert "name = \"old\"" not in text
+
+
+def test_update_searches_refuses_empty(tmp_path) -> None:
+    import pytest
+
+    from jobstreetracer.config import ConfigError
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("[app]\n", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        update_searches(cfg, [])
+    with pytest.raises(ConfigError):
+        update_searches(tmp_path / "missing.toml", [{"name": "x", "keywords": "y"}])

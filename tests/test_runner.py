@@ -185,3 +185,52 @@ def test_dry_run_first_run_does_not_seed_or_mark_state(tmp_path) -> None:
         assert [job.id for job in store.get_unnotified()] == ["3"]
     finally:
         store.close()
+
+
+def test_scrape_search_drops_listings_older_than_daterange(tmp_path) -> None:
+    """The API matches loosely and returns stale listings; anything older than
+    the configured daterange must never reach the cache."""
+    from datetime import datetime, timedelta, timezone
+
+    store = JobStore(tmp_path / "jobs.db")
+    try:
+        now = datetime.now(timezone.utc)
+        fresh = make_job("fresh")
+        fresh.listing_date = (now - timedelta(days=1)).isoformat()
+        old = make_job("old")
+        old.listing_date = (now - timedelta(days=21)).isoformat()
+        ancient = make_job("ancient")
+        ancient.listing_date = ""  # falls back to posted_display
+        ancient.posted_display = "30d+ ago"
+        unknown = make_job("unknown")
+        unknown.listing_date = ""
+        unknown.posted_display = ""  # unknown age: kept
+
+        jobs, outcome = scrape_search(
+            FakeClient([fresh, old, ancient, unknown]),
+            store,
+            search(daterange=3),
+        )
+        ids = {job.id for job in jobs}
+        assert ids == {"fresh", "unknown"}
+        assert outcome.errors == 0
+        assert store.stats()["total_jobs"] == 2
+    finally:
+        store.close()
+
+
+def test_scrape_search_records_error_message(tmp_path) -> None:
+    class FailClient:
+        def iter_search(self, *args, **kwargs):
+            raise RuntimeError("HTTP 403 challenge")
+
+        def get_detail(self, job):
+            return job
+
+    store = JobStore(tmp_path / "jobs.db")
+    try:
+        _, outcome = scrape_search(FailClient(), store, search())
+        assert outcome.errors == 1
+        assert "403" in outcome.error
+    finally:
+        store.close()

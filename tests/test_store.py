@@ -87,3 +87,29 @@ def test_search_state_tracks_first_and_last_run(tmp_path) -> None:
         assert again["last_run_at"] >= first
     finally:
         store.close()
+
+
+def test_prune_stale_removes_only_old_listings(tmp_path) -> None:
+    from jobstreetracer.models import utc_now_minus
+
+    store = JobStore(tmp_path / "jobs.db")
+    try:
+        old = make_job("old")
+        recent = make_job("recent")
+        store.upsert_jobs([old, recent])
+        # upsert stamps last_seen=now; backdate the old listing afterwards
+        with store.conn:
+            store.conn.execute(
+                "UPDATE jobs SET last_seen = ? WHERE id = 'old'",
+                (utc_now_minus(30),),
+            )
+
+        assert store.prune_stale(0) == 0
+        assert store.stats()["total_jobs"] == 2
+        assert store.prune_stale(14) == 1
+        assert store.stats()["total_jobs"] == 1
+        assert [job.id for job in store.get_unnotified()] == ["recent"]
+        # idempotent
+        assert store.prune_stale(14) == 0
+    finally:
+        store.close()
