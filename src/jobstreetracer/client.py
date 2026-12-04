@@ -276,17 +276,22 @@ class JobStreetClient:
         profile_dir = Path(self.user_data_dir)
         profile_dir.mkdir(parents=True, exist_ok=True)
         browser_env = self._browser_env(visible=visible)
+        args = [
+            "--disable-blink-features=AutomationControlled",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ]
+        # When running on Xvfb (no Wayland compositor), force X11 backend.
+        if browser_env is not None and not browser_env.get("WAYLAND_DISPLAY"):
+            if self._virtual_display and browser_env.get("DISPLAY") == self._virtual_display:
+                args.append("--ozone-platform=x11")
         launch_args: dict[str, Any] = {
             "headless": self.headless,
             "locale": self.locale,
             "extra_http_headers": {
                 "Accept-Language": "en-ID,en;q=0.9,id;q=0.8",
             },
-            "args": [
-                "--disable-blink-features=AutomationControlled",
-                "--no-first-run",
-                "--no-default-browser-check",
-            ],
+            "args": args,
         }
         if browser_env is not None:
             launch_args["env"] = browser_env
