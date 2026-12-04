@@ -347,6 +347,7 @@ def run_once(
                 errors=summary.errors,
             )
     finally:
+        client.close()
         store.close()
 
     return summary

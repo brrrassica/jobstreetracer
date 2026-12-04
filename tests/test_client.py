@@ -41,27 +41,42 @@ def test_iter_search_dedupes_across_pages() -> None:
 def test_search_normalizes_sort_and_daterange() -> None:
     """The API silently ignores invalid sortmode/daterange values, so the
     client must normalize them to what /jobsearch/v5 actually supports."""
+    from urllib.parse import parse_qs, urlparse
+
     client = JobStreetClient(delay_seconds=0)
-    captured: list[dict] = []
+    urls: list[str] = []
 
-    def fake_request(method, url, *, params=None, **kwargs):
-        captured.append(params)
-        return type("R", (), {"json": lambda self: {"data": [], "totalCount": 0}})()
+    class FakePage:
+        def goto(self, url, **kwargs):
+            urls.append(url)
+            return type("R", (), {"status": 200})()
 
-    client._request = fake_request  # type: ignore[method-assign]
+        def wait_for_timeout(self, ms):
+            pass
+
+        def title(self):
+            return "Jobs"
+
+        def evaluate(self, script):
+            return {"jobs": [], "total": 0}
+
+    client._ensure_browser = lambda: None  # type: ignore[method-assign]
+    client._page = FakePage()  # type: ignore[assignment]
+
     client.search("IoT", sort="ListedDate", daterange=30)
     client.search("IoT", sort="Relevance", daterange=3)
     client.search("IoT", sort="garbage", daterange=5)
     client.search("IoT", sort=None, daterange=90)
 
-    assert captured[0]["sortmode"] == "ListedDate"
-    assert captured[0]["daterange"] == 31  # 30 unsupported -> widest valid
-    assert captured[1]["sortmode"] == "KeywordRelevance"
-    assert captured[1]["daterange"] == 3
-    assert captured[2]["sortmode"] == "garbage"  # unknown values pass through
-    assert captured[2]["daterange"] == 7
-    assert "sortmode" not in captured[3]
-    assert captured[3]["daterange"] == 31
+    qs = [parse_qs(urlparse(u).query) for u in urls]
+    assert qs[0]["sortmode"] == ["ListedDate"]
+    assert qs[0]["daterange"] == ["31"]  # 30 unsupported -> widest valid
+    assert qs[1]["sortmode"] == ["KeywordRelevance"]
+    assert qs[1]["daterange"] == ["3"]
+    assert qs[2]["sortmode"] == ["garbage"]  # unknown values pass through
+    assert qs[2]["daterange"] == ["7"]
+    assert "sortmode" not in qs[3]
+    assert qs[3]["daterange"] == ["31"]
 
 
 def test_normalize_daterange_helpers() -> None:

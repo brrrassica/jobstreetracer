@@ -155,43 +155,46 @@ def cmd_search(args: argparse.Namespace) -> int:
     _setup_logging(args.verbose)
     config = _config_or_defaults(args.config)
     client = _client_from_config(config)
-    if args.delay is not None:
-        client.delay_seconds = max(0.0, args.delay)
+    try:
+        if args.delay is not None:
+            client.delay_seconds = max(0.0, args.delay)
 
-    jobs: dict[str, Job] = {}
-    pages = args.pages if args.pages else 1
-    for page in client.iter_search(
-        args.keywords,
-        where=args.where or None,
-        page_size=args.page_size,
-        sort=args.sort or None,
-        daterange=args.daterange,
-        max_pages=pages,
-        max_jobs=args.limit,
-    ):
-        for job in page.jobs:
-            jobs[job.id] = job
+        jobs: dict[str, Job] = {}
+        pages = args.pages if args.pages else 1
+        for page in client.iter_search(
+            args.keywords,
+            where=args.where or None,
+            page_size=args.page_size,
+            sort=args.sort or None,
+            daterange=args.daterange,
+            max_pages=pages,
+            max_jobs=args.limit,
+        ):
+            for job in page.jobs:
+                jobs[job.id] = job
 
-    result = list(jobs.values())
-    if args.details:
-        enriched: list[Job] = []
-        for job in result[: args.details]:
-            try:
-                enriched.append(client.get_detail(job))
-                log.info("enriched %s", job.id)
-            except Exception as exc:
-                log.warning("detail failed for %s: %s", job.id, exc)
-                enriched.append(job)
-        result[0 : min(args.details, len(result))] = enriched
+        result = list(jobs.values())
+        if args.details:
+            enriched: list[Job] = []
+            for job in result[: args.details]:
+                try:
+                    enriched.append(client.get_detail(job))
+                    log.info("enriched %s", job.id)
+                except Exception as exc:
+                    log.warning("detail failed for %s: %s", job.id, exc)
+                    enriched.append(job)
+            result[0 : min(args.details, len(result))] = enriched
 
-    if args.json:
-        print(json.dumps([job.to_dict(include_raw=False) for job in result], indent=2))
-    else:
-        _print_jobs_table(result)
-        if args.details and result and result[0].description_text:
-            console.rule(result[0].title)
-            console.print(result[0].description_text[:3000])
-    return 0
+        if args.json:
+            print(json.dumps([job.to_dict(include_raw=False) for job in result], indent=2))
+        else:
+            _print_jobs_table(result)
+            if args.details and result and result[0].description_text:
+                console.rule(result[0].title)
+                console.print(result[0].description_text[:3000])
+        return 0
+    finally:
+        client.close()
 
 
 def cmd_jobs(args: argparse.Namespace) -> int:
@@ -279,8 +282,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "(set TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)"
             )
 
+    client = _client_from_config(config)
     try:
-        client = _client_from_config(config)
         client.max_retries = 2
         client.delay_seconds = 0
         page = client.search("", page_size=1)
@@ -288,6 +291,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except Exception as exc:
         console.print(f"[red]✗[/red] JobStreet API: {exc}")
         ok = False
+    finally:
+        client.close()
 
     return 0 if ok else 1
 

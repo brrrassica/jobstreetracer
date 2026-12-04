@@ -3,16 +3,21 @@
 JobStreet is powered by SEEK. The site's own search endpoint is a free,
 keyless JSON API. It is unofficial: it can change, rate-limit, or start
 requiring a browser challenge at any time.
+
+Uses a real headless browser (Playwright) so requests carry a genuine browser
+fingerprint and can pass Cloudflare challenges that block plain HTTP clients.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import random
+import shutil
 import time
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Iterator
-
-from curl_cffi import requests
 
 from .models import Job, SearchPage
 from .parsing import parse_job_detail
@@ -34,6 +39,16 @@ SORT_MODES = {
     "listingsage": "ListedDate",
 }
 
+_BROWSER_CANDIDATES = (
+    "google-chrome-stable",
+    "google-chrome",
+    "chromium-browser",
+    "chromium",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+)
+
 
 def normalize_sort(sort: str | None) -> str | None:
     """Map human sort names to the API's sortmode values."""
@@ -52,6 +67,15 @@ def normalize_daterange(days: int | None) -> int | None:
     return SUPPORTED_DATERANGES[-1]
 
 
+def _join_list(values: list[Any]) -> str:
+    seen: list[str] = []
+    for value in values:
+        text = str(value).strip()
+        if text and text not in seen:
+            seen.append(text)
+    return ", ".join(seen)
+
+
 class JobStreetError(RuntimeError):
     pass
 
@@ -64,6 +88,32 @@ class ApiError(JobStreetError):
     pass
 
 
+@dataclass
+class _Response:
+    status_code: int
+    headers: dict[str, str]
+    text: str
+    _json: Any = None
+
+    def json(self) -> Any:
+        if self._json is not None:
+            return self._json
+        import json as _json
+
+        return _json.loads(self.text)
+
+
+def _find_browser_executable() -> str | None:
+    configured = os.environ.get("JOBSTREETRACER_BROWSER")
+    if configured:
+        return configured
+    for candidate in _BROWSER_CANDIDATES:
+        path = shutil.which(candidate) if not os.path.isabs(candidate) else candidate
+        if path and os.path.exists(path):
+            return path
+    return None
+
+
 class JobStreetClient:
     def __init__(
         self,
@@ -74,6 +124,9 @@ class JobStreetClient:
         delay_seconds: float = 1.0,
         timeout: float = 30.0,
         max_retries: int = 4,
+        browser_executable: str | None = None,
+        headless: bool | None = None,
+        user_data_dir: str | os.PathLike[str] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.locale = locale
@@ -81,10 +134,104 @@ class JobStreetClient:
         self.delay_seconds = max(0.0, delay_seconds)
         self.timeout = timeout
         self.max_retries = max(1, max_retries)
-        self.session = requests.Session()
+        self.browser_executable = browser_executable
+        env_headless = os.environ.get("JOBSTREETRACER_HEADLESS")
+        if headless is not None:
+            self.headless = headless
+        elif env_headless is not None:
+            self.headless = env_headless.strip().lower() in {"1", "true", "yes"}
+        else:
+            # Headless Chrome is often fingerprinted by Cloudflare; prefer a
+            # headed browser when a display is available so challenges can pass.
+            self.headless = not bool(
+                os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+            )
+        env_profile = os.environ.get("JOBSTREETRACER_BROWSER_PROFILE")
+        if user_data_dir is not None:
+            self.user_data_dir = str(user_data_dir)
+        elif env_profile:
+            self.user_data_dir = env_profile
+        else:
+            self.user_data_dir = str(
+                Path.home() / ".local" / "share" / "jobstreetracer" / "browser-profile"
+            )
         self._last_request = 0.0
-        self._impersonation = "chrome"
-        self._impersonations = ["chrome", "safari", "edge"]
+        self._pw = None
+        self._browser = None
+        self._context = None
+        self._page = None
+
+    # -- lifecycle -----------------------------------------------------
+    def _ensure_browser(self):
+        if self._context is not None:
+            return self._context
+        from playwright.sync_api import sync_playwright
+
+        executable = self.browser_executable or _find_browser_executable()
+        self._pw = sync_playwright().start()
+        profile_dir = Path(self.user_data_dir)
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        launch_args: dict[str, Any] = {
+            "headless": self.headless,
+            "locale": self.locale,
+            "extra_http_headers": {
+                "Accept-Language": "en-ID,en;q=0.9,id;q=0.8",
+            },
+            "args": [
+                "--disable-blink-features=AutomationControlled",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ],
+        }
+        if executable:
+            launch_args["executable_path"] = executable
+        try:
+            self._context = self._pw.chromium.launch_persistent_context(
+                str(profile_dir), **launch_args
+            )
+        except Exception:
+            # Fall back to Playwright-managed chromium if system browser failed.
+            if "executable_path" in launch_args:
+                log.warning(
+                    "failed to launch %s, falling back to playwright chromium",
+                    executable,
+                )
+                launch_args.pop("executable_path", None)
+                self._context = self._pw.chromium.launch_persistent_context(
+                    str(profile_dir), **launch_args
+                )
+            else:
+                raise
+        self._browser = self._context.browser
+        # Stealth: hide webdriver flag.
+        self._context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        )
+        self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
+        self._warm_up()
+        return self._context
+
+    def close(self) -> None:
+        for attr in ("_page", "_context", "_browser"):
+            obj = getattr(self, attr)
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        if self._pw is not None:
+            try:
+                self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
     # -- low level -----------------------------------------------------
     def _throttle(self) -> None:
@@ -94,24 +241,23 @@ class JobStreetClient:
         if wait > 0:
             time.sleep(wait)
 
-    def _headers(self, *, accept: str, referer: str | None = None) -> dict[str, str]:
-        headers = {
-            "Accept": accept,
-            "Accept-Language": "en-ID,en;q=0.9,id;q=0.8",
-        }
-        if referer:
-            headers["Referer"] = referer
-        return headers
-
     def _warm_up(self) -> None:
-        """Visit a normal page so the session has fresh cookies."""
+        """Visit a normal page so the browser has cookies/challenge clearance."""
+        page = self._page
+        if page is None:
+            return
         try:
-            self.session.get(
+            page.goto(
                 f"{self.base_url}/id/jobs",
-                impersonate=self._impersonation,
-                timeout=self.timeout,
-                headers=self._headers(accept="text/html"),
+                wait_until="domcontentloaded",
+                timeout=int(self.timeout * 1000),
             )
+            # Give Cloudflare/challenge scripts time to settle or be solved.
+            for _ in range(20):
+                title = (page.title() or "").strip().lower()
+                if "just a moment" not in title and "attention required" not in title:
+                    break
+                page.wait_for_timeout(1000)
         except Exception as exc:  # pragma: no cover - best effort only
             log.debug("warm-up failed: %s", exc)
 
@@ -122,19 +268,24 @@ class JobStreetClient:
         *,
         accept: str = "application/json",
         referer: str | None = None,
+        params: dict[str, Any] | None = None,
         **kwargs: Any,
-    ) -> requests.Response:
+    ) -> _Response:
+        context = self._ensure_browser()
+        headers = {"Accept": accept}
+        if referer:
+            headers["Referer"] = referer
+
         last_error: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             self._throttle()
             try:
-                response = self.session.request(
-                    method,
+                response = context.request.fetch(
                     url,
-                    impersonate=self._impersonation,
-                    timeout=self.timeout,
-                    headers=self._headers(accept=accept, referer=referer),
-                    **kwargs,
+                    method=method.upper(),
+                    params=params,
+                    headers=headers,
+                    timeout=int(self.timeout * 1000),
                 )
             except Exception as exc:
                 last_error = exc
@@ -145,18 +296,19 @@ class JobStreetClient:
                 continue
 
             self._last_request = time.monotonic()
-            challenged = response.status_code == 403 or response.headers.get(
-                "cf-mitigated"
-            ) == "challenge"
-            if not challenged and response.status_code not in (429, 500, 502, 503, 504):
-                if response.status_code >= 400:
-                    raise ApiError(f"HTTP {response.status_code} for {url}")
-                return response
+            status = response.status
+            resp_headers = {k.lower(): v for k, v in response.headers.items()}
+            body = response.text()
+            challenged = status == 403 or resp_headers.get("cf-mitigated") == "challenge"
+            if not challenged and status not in (429, 500, 502, 503, 504):
+                if status >= 400:
+                    raise ApiError(f"HTTP {status} for {url}")
+                return _Response(status_code=status, headers=resp_headers, text=body)
 
             last_error = (
-                BlockedError(f"HTTP {response.status_code} challenge for {url}")
+                BlockedError(f"HTTP {status} challenge for {url}")
                 if challenged
-                else ApiError(f"HTTP {response.status_code} for {url}")
+                else ApiError(f"HTTP {status} for {url}")
             )
             log.warning(
                 "blocked/server error (%s/%s): %s",
@@ -167,12 +319,9 @@ class JobStreetClient:
             if attempt == self.max_retries:
                 break
             if challenged:
-                self._impersonation = self._impersonations[
-                    attempt % len(self._impersonations)
-                ]
                 self._warm_up()
-            retry_after = response.headers.get("Retry-After")
-            if retry_after and retry_after.isdigit():
+            retry_after = resp_headers.get("retry-after")
+            if retry_after and str(retry_after).isdigit():
                 time.sleep(min(int(retry_after), 30))
             else:
                 time.sleep(min(2 ** attempt + random.random(), 30))
@@ -194,51 +343,148 @@ class JobStreetClient:
         worktype: str | None = None,
         extra: dict[str, Any] | None = None,
     ) -> SearchPage:
+        """Search via the real browser-rendered search page.
+
+        The JSON API endpoint is aggressively Cloudflare-protected; the HTML
+        search page renders the same results in the DOM for a real browser.
+        """
         page_size = max(1, min(int(page_size), MAX_PAGE_SIZE))
-        params: dict[str, Any] = {
-            "siteKey": self.site_key,
-            "sourcesystem": "houston",
-            "keywords": keywords,
-            "page": max(1, int(page)),
-            "pageSize": page_size,
-            "locale": self.locale,
-        }
+        page_num = max(1, int(page))
+        params: dict[str, Any] = {}
+        if keywords:
+            params["keywords"] = keywords
         if where:
             params["where"] = where
-        if normalize_sort(sort):
-            params["sortmode"] = normalize_sort(sort)
-        if daterange:
-            params["daterange"] = normalize_daterange(daterange)
+        sortmode = normalize_sort(sort)
+        if sortmode:
+            params["sortmode"] = sortmode
+        dr = normalize_daterange(daterange) if daterange else None
+        if dr:
+            params["daterange"] = dr
         if worktype:
             params["worktype"] = worktype
+        if page_num > 1:
+            params["page"] = page_num
         if extra:
             params.update(extra)
 
-        response = self._request(
-            "GET",
-            f"{self.base_url}{SEARCH_PATH}",
-            params=params,
-            referer=f"{self.base_url}/id/jobs",
-        )
-        try:
-            data = response.json()
-        except Exception as exc:
-            raise ApiError(f"search response was not JSON: {exc}") from exc
+        from urllib.parse import urlencode
 
-        items = data.get("data") or []
-        jobs = [
-            Job.from_search(item, base_url=self.base_url, search_name="")
-            for item in items
-            if isinstance(item, dict) and item.get("id")
-        ]
-        total = int(data.get("totalCount") or 0)
+        search_url = f"{self.base_url}/id/jobs"
+        if params:
+            search_url = f"{search_url}?{urlencode(params)}"
+
+        self._ensure_browser()
+        self._throttle()
+        page_obj = self._page
+        if page_obj is None:
+            raise JobStreetError("browser page not available")
+
+        last_error: Exception | None = None
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                resp = page_obj.goto(
+                    search_url,
+                    wait_until="domcontentloaded",
+                    timeout=int(self.timeout * 1000),
+                )
+                page_obj.wait_for_timeout(2500)
+                self._last_request = time.monotonic()
+                status = resp.status if resp else 0
+                title = (page_obj.title() or "").lower()
+                challenged = status == 403 or "just a moment" in title or "attention required" in title
+                if challenged:
+                    last_error = BlockedError(f"HTTP {status} challenge for {search_url}")
+                    log.warning("blocked/server error (%s/%s): %s", attempt, self.max_retries, last_error)
+                    self._warm_up()
+                    if attempt == self.max_retries:
+                        break
+                    time.sleep(min(2 ** attempt + random.random(), 30))
+                    continue
+                if status >= 400:
+                    raise ApiError(f"HTTP {status} for {search_url}")
+                break
+            except (BlockedError, ApiError):
+                raise
+            except Exception as exc:
+                last_error = exc
+                log.warning("request error (%s/%s): %s", attempt, self.max_retries, exc)
+                if attempt == self.max_retries:
+                    break
+                time.sleep(min(2 ** attempt + random.random(), 30))
+        else:
+            raise JobStreetError(str(last_error))
+        if last_error and isinstance(last_error, BlockedError):
+            # loop exited via break on last attempt
+            raise last_error
+
+        jobs, total = self._extract_search_page(page_obj)
         return SearchPage(
             jobs=jobs,
             total_count=total,
-            page=page,
-            page_size=page_size,
-            raw=data,
+            page=page_num,
+            page_size=len(jobs) or page_size,
+            raw={"source": "dom", "url": search_url},
         )
+
+    def _extract_search_page(self, page_obj) -> tuple[list[Job], int]:
+        data = page_obj.evaluate(
+            """() => {
+            const text = (el, sel) => el.querySelector(sel)?.textContent?.trim() || '';
+            const attr = (el, sel, a) => el.querySelector(sel)?.getAttribute(a) || '';
+            const all = (el, sel) => Array.from(el.querySelectorAll(sel)).map(e=>e.textContent.trim()).filter(Boolean);
+            const cards = Array.from(document.querySelectorAll('[data-testid="job-card"]'));
+            const jobs = cards.map(card => ({
+                id: card.getAttribute('data-job-id') || '',
+                title: text(card, '[data-automation="jobTitle"]'),
+                company: text(card, '[data-automation="jobCompany"]'),
+                location: all(card, '[data-automation="jobLocation"]'),
+                salary: text(card, '[data-automation="jobSalary"]'),
+                listingDate: text(card, '[data-automation="jobListingDate"]'),
+                shortDesc: text(card, '[data-automation="jobShortDescription"]'),
+                href: attr(card, 'a[data-automation="jobTitle"]', 'href') || attr(card, 'a[href*="/job/"]','href'),
+                workTypes: all(card, '[data-automation="jobWorkType"]'),
+            }));
+            let total = 0;
+            const countEl = document.querySelector('[data-automation="totalJobsMessage"]');
+            if (countEl) {
+                const m = countEl.textContent.match(/([\\d,.]+)/g);
+                if (m) { const n = parseInt(m[m.length-1].replace(/[,.]/g,''), 10); if (!isNaN(n)) total = n; }
+            }
+            if (!total) {
+                // fallback: look for "X jobs" patterns
+                const body = document.body?.innerText || '';
+                const m = body.match(/(\\d[\\d,.]*)\\s*(?:jobs|lowongan|pekerjaan)/i);
+                if (m) total = parseInt(m[1].replace(/[,.]/g,''), 10) || 0;
+            }
+            return {jobs, total};
+        }"""
+        )
+        jobs: list[Job] = []
+        for item in data.get("jobs") or []:
+            job_id = str(item.get("id") or "").strip()
+            if not job_id:
+                continue
+            href = str(item.get("href") or "")
+            if href.startswith("/"):
+                href = f"{self.base_url}{href}"
+            jobs.append(
+                Job(
+                    id=job_id,
+                    title=str(item.get("title") or "").strip(),
+                    company=str(item.get("company") or "").strip(),
+                    location=_join_list(item.get("location") or []),
+                    salary=str(item.get("salary") or "").strip(),
+                    listing_date="",
+                    listing_date_display=str(item.get("listingDate") or "").strip(),
+                    teaser=str(item.get("shortDesc") or "").strip(),
+                    work_types=_join_list(item.get("workTypes") or []),
+                    url=href or f"{self.base_url}/id/job/{job_id}",
+                    raw=item,
+                )
+            )
+        total = int(data.get("total") or len(jobs))
+        return jobs, total
 
     def iter_search(
         self,
@@ -274,10 +520,19 @@ class JobStreetClient:
 
     def get_detail(self, job: Job) -> Job:
         url = job.url or f"{self.base_url}/id/job/{job.id}"
-        response = self._request(
-            "GET",
+        self._ensure_browser()
+        self._throttle()
+        page_obj = self._page
+        if page_obj is None:
+            raise JobStreetError("browser page not available")
+        resp = page_obj.goto(
             url,
-            accept="text/html",
-            referer=f"{self.base_url}/id/jobs",
+            wait_until="domcontentloaded",
+            timeout=int(self.timeout * 1000),
         )
-        return parse_job_detail(response.text, job)
+        page_obj.wait_for_timeout(1500)
+        self._last_request = time.monotonic()
+        status = resp.status if resp else 0
+        if status >= 400:
+            raise ApiError(f"HTTP {status} for {url}")
+        return parse_job_detail(page_obj.content(), job)
