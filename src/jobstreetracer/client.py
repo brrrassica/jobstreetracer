@@ -193,8 +193,9 @@ class JobStreetClient:
         if env_vd is not None:
             self._prefer_virtual = env_vd.strip().lower() in {"1", "true", "yes"}
         else:
-            # In daemon/headless-host situations, prefer a virtual headed browser.
-            self._prefer_virtual = not bool(self._real_display or self._real_wayland)
+            # Prefer Xvfb-backed headed browser to avoid CF fingerprinting and
+            # keep scraping off the user's desktop; fall back to real display.
+            self._prefer_virtual = bool(_find_xvfb())
         self._xvfb_proc: subprocess.Popen[bytes] | None = None
         self._virtual_display: str | None = None
         self._last_request = 0.0

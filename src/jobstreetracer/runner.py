@@ -89,6 +89,27 @@ def _age_days(job: Job, now: datetime) -> float | None:
     return None  # unknown age: keep rather than guess
 
 
+def _matches_keywords(job: Job, keywords: str) -> bool:
+    """Loose client-side relevance filter for broad JobStreet search results."""
+    tokens = [t.casefold() for t in re.split(r"\s+", (keywords or "").strip()) if t]
+    if not tokens:
+        return True
+    haystack = " ".join(
+        [
+            job.title,
+            job.company,
+            job.location,
+            job.teaser,
+            job.description_text,
+            job.classification,
+            job.subclassification,
+            job.work_types,
+            job.work_arrangement,
+        ]
+    ).casefold()
+    return all(token in haystack for token in tokens)
+
+
 def scrape_search(
     client: JobStreetClient,
     store: JobStore,
@@ -136,6 +157,17 @@ def scrape_search(
         }
         for job_id in stale_ids:
             log.debug("[%s] dropping %s: older than %sd", search.name, job_id, search.daterange)
+            jobs_by_id.pop(job_id, None)
+
+    # JobStreet keyword search can be broad; drop obvious non-matches.
+    if search.keywords:
+        irrelevant_ids = {
+            job.id
+            for job in jobs_by_id.values()
+            if not _matches_keywords(job, search.keywords)
+        }
+        for job_id in irrelevant_ids:
+            log.debug("[%s] dropping %s: does not match keywords %r", search.name, job_id, search.keywords)
             jobs_by_id.pop(job_id, None)
 
     jobs = list(jobs_by_id.values())

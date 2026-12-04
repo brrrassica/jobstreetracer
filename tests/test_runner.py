@@ -33,7 +33,7 @@ def make_job(job_id: str) -> Job:
 
 
 def search(name: str = "test", **kwargs) -> SearchConfig:
-    return SearchConfig(name=name, keywords='"x"', enrich=False, **kwargs)
+    return SearchConfig(name=name, keywords="Job", enrich=False, **kwargs)
 
 
 def test_first_run_seeds_silently_then_alerts_new_jobs(tmp_path) -> None:
