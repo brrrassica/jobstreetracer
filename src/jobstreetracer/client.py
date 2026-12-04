@@ -14,6 +14,8 @@ import logging
 import os
 import random
 import shutil
+import signal
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -114,6 +116,36 @@ def _find_browser_executable() -> str | None:
     return None
 
 
+def _find_xvfb() -> str | None:
+    return shutil.which("Xvfb")
+
+
+def _screen_resolution() -> str:
+    """Best-effort primary screen resolution, fallback to 1920x1080."""
+    try:
+        out = subprocess.check_output(
+            ["xrandr"], text=True, stderr=subprocess.DEVNULL, timeout=5
+        )
+        for line in out.splitlines():
+            if "*" in line:
+                # e.g. "   1920x1080     60.00*+  59.96"
+                token = line.split()[0]
+                if "x" in token:
+                    return token
+    except Exception:
+        pass
+    return "1920x1080"
+
+
+def _free_display() -> str:
+    for n in range(99, 120):
+        lock = Path(f"/tmp/.X{n}-lock")
+        sock = Path(f"/tmp/.X11-unix/X{n}")
+        if not lock.exists() and not sock.exists():
+            return f":{n}"
+    return ":99"
+
+
 class JobStreetClient:
     def __init__(
         self,
@@ -155,6 +187,16 @@ class JobStreetClient:
             self.user_data_dir = str(
                 Path.home() / ".local" / "share" / "jobstreetracer" / "browser-profile"
             )
+        self._real_display = os.environ.get("DISPLAY")
+        self._real_wayland = os.environ.get("WAYLAND_DISPLAY")
+        env_vd = os.environ.get("JOBSTREETRACER_VIRTUAL_DISPLAY")
+        if env_vd is not None:
+            self._prefer_virtual = env_vd.strip().lower() in {"1", "true", "yes"}
+        else:
+            # In daemon/headless-host situations, prefer a virtual headed browser.
+            self._prefer_virtual = not bool(self._real_display or self._real_wayland)
+        self._xvfb_proc: subprocess.Popen[bytes] | None = None
+        self._virtual_display: str | None = None
         self._last_request = 0.0
         self._pw = None
         self._browser = None
@@ -162,7 +204,69 @@ class JobStreetClient:
         self._page = None
 
     # -- lifecycle -----------------------------------------------------
-    def _ensure_browser(self):
+    def _start_xvfb(self) -> str | None:
+        if self._xvfb_proc is not None and self._virtual_display:
+            return self._virtual_display
+        xvfb = _find_xvfb()
+        if not xvfb:
+            log.warning("Xvfb not found; cannot create virtual display")
+            return None
+        resolution = _screen_resolution()
+        display = _free_display()
+        cmd = [xvfb, display, "-screen", "0", f"{resolution}x24", "-nolisten", "tcp"]
+        try:
+            self._xvfb_proc = subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            time.sleep(0.5)
+            if self._xvfb_proc.poll() is not None:
+                log.warning("Xvfb exited immediately on %s", display)
+                self._xvfb_proc = None
+                return None
+            self._virtual_display = display
+            log.info("started Xvfb on %s (%s)", display, resolution)
+            return display
+        except Exception as exc:
+            log.warning("failed to start Xvfb: %s", exc)
+            self._xvfb_proc = None
+            self._virtual_display = None
+            return None
+
+    def _stop_xvfb(self) -> None:
+        proc = self._xvfb_proc
+        self._xvfb_proc = None
+        self._virtual_display = None
+        if proc is None:
+            return
+        try:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def _browser_env(self, *, visible: bool = False) -> dict[str, str] | None:
+        env = os.environ.copy()
+        if visible or not self._prefer_virtual:
+            # Use real display if available.
+            if self._real_display:
+                env["DISPLAY"] = self._real_display
+            if self._real_wayland:
+                env["WAYLAND_DISPLAY"] = self._real_wayland
+            return env
+        display = self._start_xvfb()
+        if not display:
+            # Fallback to real display if available.
+            if self._real_display or self._real_wayland:
+                return None
+            return None
+        env["DISPLAY"] = display
+        env.pop("WAYLAND_DISPLAY", None)
+        return env
+
+    def _ensure_browser(self, *, visible: bool = False):
         if self._context is not None:
             return self._context
         from playwright.sync_api import sync_playwright
@@ -171,6 +275,7 @@ class JobStreetClient:
         self._pw = sync_playwright().start()
         profile_dir = Path(self.user_data_dir)
         profile_dir.mkdir(parents=True, exist_ok=True)
+        browser_env = self._browser_env(visible=visible)
         launch_args: dict[str, Any] = {
             "headless": self.headless,
             "locale": self.locale,
@@ -183,6 +288,8 @@ class JobStreetClient:
                 "--no-default-browser-check",
             ],
         }
+        if browser_env is not None:
+            launch_args["env"] = browser_env
         if executable:
             launch_args["executable_path"] = executable
         try:
@@ -211,7 +318,7 @@ class JobStreetClient:
         self._warm_up()
         return self._context
 
-    def close(self) -> None:
+    def _close_browser(self) -> None:
         for attr in ("_page", "_context", "_browser"):
             obj = getattr(self, attr)
             if obj is not None:
@@ -227,6 +334,10 @@ class JobStreetClient:
                 pass
             self._pw = None
 
+    def close(self) -> None:
+        self._close_browser()
+        self._stop_xvfb()
+
     def __enter__(self):
         return self
 
@@ -241,6 +352,62 @@ class JobStreetClient:
         if wait > 0:
             time.sleep(wait)
 
+    def _is_challenged(self, page=None) -> bool:
+        page = page or self._page
+        if page is None:
+            return False
+        try:
+            title = (page.title() or "").strip().lower()
+            if "just a moment" in title or "attention required" in title:
+                return True
+            # Common CF turnstile / challenge markers in DOM.
+            return bool(
+                page.evaluate(
+                    """() => !!(
+                        document.querySelector('iframe[src*="challenges.cloudflare.com"]') ||
+                        document.querySelector('input[name="cf-turnstile-response"]') ||
+                        document.querySelector('#challenge-running, #challenge-form')
+                    )"""
+                )
+            )
+        except Exception:
+            return False
+
+    def _handoff_for_captcha(self, url: str) -> bool:
+        """Close virtual browser, open on real display for human solve, then return."""
+        if not (self._real_display or self._real_wayland):
+            log.error("captcha/challenge requires a visible display, but none is available")
+            return False
+        log.warning(
+            "Cloudflare challenge needs human attention; opening browser on visible display: %s",
+            url,
+        )
+        self._close_browser()
+        try:
+            self._ensure_browser(visible=True)
+            page = self._page
+            if page is None:
+                return False
+            page.goto(url, wait_until="domcontentloaded", timeout=int(self.timeout * 1000))
+            # Wait up to 5 minutes for the user to solve.
+            for _ in range(300):
+                try:
+                    if not self._is_challenged(page):
+                        log.info("challenge cleared on visible display")
+                        page.wait_for_timeout(1000)
+                        return True
+                except Exception:
+                    # Page/browser may have been closed by user.
+                    break
+                try:
+                    page.wait_for_timeout(1000)
+                except Exception:
+                    break
+            log.warning("challenge was not cleared within the handoff timeout")
+            return False
+        finally:
+            self._close_browser()
+
     def _warm_up(self) -> None:
         """Visit a normal page so the browser has cookies/challenge clearance."""
         page = self._page
@@ -254,10 +421,11 @@ class JobStreetClient:
             )
             # Give Cloudflare/challenge scripts time to settle or be solved.
             for _ in range(20):
-                title = (page.title() or "").strip().lower()
-                if "just a moment" not in title and "attention required" not in title:
+                if not self._is_challenged(page):
                     break
                 page.wait_for_timeout(1000)
+            if self._is_challenged(page):
+                self._handoff_for_captcha(f"{self.base_url}/id/jobs")
         except Exception as exc:  # pragma: no cover - best effort only
             log.debug("warm-up failed: %s", exc)
 
@@ -396,8 +564,11 @@ class JobStreetClient:
                 if challenged:
                     last_error = BlockedError(f"HTTP {status} challenge for {search_url}")
                     log.warning("blocked/server error (%s/%s): %s", attempt, self.max_retries, last_error)
-                    self._warm_up()
-                    if attempt == self.max_retries:
+                    if not self._handoff_for_captcha(search_url):
+                        self._warm_up()
+                    self._ensure_browser()
+                    page_obj = self._page
+                    if attempt == self.max_retries or page_obj is None:
                         break
                     time.sleep(min(2 ** attempt + random.random(), 30))
                     continue
