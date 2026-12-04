@@ -1,5 +1,22 @@
-# Copy to config.toml and edit the searches.
+# JobStreetracer configuration.
 # Relative paths are resolved against this file's directory.
+#
+# There are no example searches here on purpose: searches are managed in the
+# PWA. Edit or add a search there and hit refresh - the PWA syncs its saved
+# searches into the [[search]] blocks of your config.toml automatically.
+#
+# To manage searches by hand instead, add blocks like:
+#
+# [[search]]
+# name = "my-search"
+# keywords = '"exact phrase"'  # quotes = exact phrase, much less noise
+# where = "Jakarta"
+# sort = "ListedDate"          # or "KeywordRelevance"
+# daterange = 3                # supported by the API: 1, 3, 7, 31
+# page_size = 30               # API accepts up to 100
+# max_pages = 3
+# enrich = true
+# enabled = true
 
 [app]
 locale = "en-ID"
@@ -10,29 +27,7 @@ enrich_details = true        # fetch full description from each job page
 output_dir = "data"
 db_path = "data/jobs.db"
 notify_max_jobs = 40         # cap Telegram messages per run
+prune_after_days = 14        # drop listings not seen in any search for 14 days
 schedule = "*/15 * * * *"     # every 15 minutes (used by `jobstreetracer schedule`)
 timezone = "Asia/Jakarta"
 notify_on_first_run = false  # seed existing results silently; alert only on unseen jobs
-
-[[search]]
-name = "data-engineer-jakarta"
-keywords = '"data engineer"'  # quotes = exact phrase, much less noise
-where = "Jakarta"
-sort = "Relevance"           # or "ListedDate" for newest-first (noisier)
-daterange = 14               # only jobs from the last 14 days
-page_size = 30               # API accepts up to 100
-max_pages = 3
-enrich = true
-enabled = true
-
-# Add more searches by repeating the block:
-#
-# [[search]]
-# name = "head-of-technology"
-# keywords = "head of technology"
-# where = "Jakarta"
-# sort = "ListedDate"
-# daterange = 30
-# page_size = 30
-# max_pages = 2
-# enrich = true

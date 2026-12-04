@@ -226,16 +226,22 @@ def run_once(
 ) -> RunSummary:
     config = load_config(config_path)
     selected = set(search_names or [])
+    if selected - {item.name for item in config.searches}:
+        missing = ", ".join(sorted(selected - {item.name for item in config.searches}))
+        raise ValueError(f"unknown search name(s): {missing}")
     searches = [
         item
         for item in config.searches
         if item.enabled and (not selected or item.name in selected)
     ]
     if not searches:
+        if not config.searches:
+            log.warning(
+                "no searches configured; add or edit searches in the PWA and "
+                "hit refresh - they are synced into config.toml automatically"
+            )
+            return RunSummary(started_at=utc_now())
         raise ValueError("no enabled searches matched")
-    if selected - {item.name for item in searches}:
-        missing = ", ".join(sorted(selected - {item.name for item in searches}))
-        raise ValueError(f"unknown search name(s): {missing}")
 
     store = JobStore(config.db_path)
     client = JobStreetClient(

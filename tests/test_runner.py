@@ -234,3 +234,21 @@ def test_scrape_search_records_error_message(tmp_path) -> None:
         assert "403" in outcome.error
     finally:
         store.close()
+
+
+def test_run_once_with_no_searches_returns_empty_summary(tmp_path, monkeypatch) -> None:
+    """Searches come only from the PWA; an empty config is a no-op, not a crash."""
+    import json
+
+    from jobstreetracer.runner import run_once
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        '[app]\noutput_dir = "out"\ndb_path = "jobs.db"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    summary = run_once(cfg)
+    assert json.dumps(summary.to_dict())  # serializable
+    assert summary.searches == []
+    assert summary.scanned == 0

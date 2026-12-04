@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import tomllib
@@ -10,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
+
+log = logging.getLogger(__name__)
 
 DEFAULT_CONFIG_NAME = "config.toml"
 
@@ -27,16 +30,18 @@ schedule = "*/15 * * * *"
 timezone = "Asia/Jakarta"
 notify_on_first_run = false
 
-[[search]]
-name = "data-engineer-jakarta"
-keywords = '"data engineer"'   # quotes = exact phrase (much less noise)
-where = "Jakarta"
-sort = "Relevance"
-daterange = 14
-page_size = 30
-max_pages = 3
-enrich = true
-enabled = true
+# No searches here yet: searches are managed in the PWA (edit a search, then
+# hit refresh) and synced into this file's [[search]] blocks automatically.
+# To manage them by hand instead, add blocks like:
+#
+# [[search]]
+# name = "my-search"
+# keywords = '"exact phrase"'   # quotes = exact match, much less noise
+# where = "Jakarta"
+# sort = "ListedDate"
+# daterange = 3                 # supported by the API: 1, 3, 7, 31
+# page_size = 30
+# max_pages = 3
 """
 
 
@@ -158,7 +163,11 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         if isinstance(item, dict)
     ]
     if not searches:
-        raise ConfigError("no [[search]] blocks found in config")
+        log.warning(
+            "no [[search]] blocks in %s; searches are managed from the PWA "
+            "and are synced into the config on the next refresh",
+            config_path,
+        )
 
     base = config_path.parent
     output_dir = _resolve(

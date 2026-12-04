@@ -133,3 +133,40 @@ def test_update_searches_refuses_empty(tmp_path) -> None:
         update_searches(cfg, [])
     with pytest.raises(ConfigError):
         update_searches(tmp_path / "missing.toml", [{"name": "x", "keywords": "y"}])
+
+
+def test_load_config_allows_zero_searches(tmp_path, monkeypatch) -> None:
+    """Searches come only from the PWA now; a config without [[search]] is valid."""
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("[app]\nlocale = \"en-ID\"\n", encoding="utf-8")
+    monkeypatch.setenv("JOBSTREETRACER_OUTPUT_DIR", str(tmp_path / "out"))
+    monkeypatch.setenv("JOBSTREETRACER_DB", str(tmp_path / "db.sqlite"))
+    config = load_config(cfg)
+    assert config.searches == []
+
+
+def test_default_config_template_has_no_example_search(tmp_path) -> None:
+    from jobstreetracer.config import CONFIG_TEMPLATE, write_default_config
+
+    # The template may mention [[search]] in comments, but must not ship an
+    # active example search.
+    active_blocks = [
+        line for line in CONFIG_TEMPLATE.splitlines()
+        if line.startswith("[[search]]")
+    ]
+    assert active_blocks == []
+    target = write_default_config(tmp_path / "config.toml")
+    monkeypatch_env = {
+        "JOBSTREETRACER_OUTPUT_DIR": str(tmp_path / "out"),
+        "JOBSTREETRACER_DB": str(tmp_path / "db.sqlite"),
+    }
+    import os
+
+    for key, value in monkeypatch_env.items():
+        os.environ[key] = value
+    try:
+        config = load_config(target)
+    finally:
+        for key in monkeypatch_env:
+            os.environ.pop(key, None)
+    assert config.searches == []
