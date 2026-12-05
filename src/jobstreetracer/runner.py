@@ -89,9 +89,16 @@ def _age_days(job: Job, now: datetime) -> float | None:
     return None  # unknown age: keep rather than guess
 
 
+def _keyword_tokens(keywords: str) -> list[str]:
+    # Strip JobStreet quote/boolean syntax for loose local relevance matching.
+    cleaned = re.sub(r'["\'()]+', " ", keywords or "")
+    cleaned = re.sub(r"\b(AND|OR|NOT)\b", " ", cleaned, flags=re.IGNORECASE)
+    return [t.casefold() for t in re.split(r"\s+", cleaned.strip()) if t]
+
+
 def _matches_keywords(job: Job, keywords: str) -> bool:
     """Loose client-side relevance filter for broad JobStreet search results."""
-    tokens = [t.casefold() for t in re.split(r"\s+", (keywords or "").strip()) if t]
+    tokens = _keyword_tokens(keywords)
     if not tokens:
         return True
     haystack = " ".join(
@@ -107,6 +114,9 @@ def _matches_keywords(job: Job, keywords: str) -> bool:
             job.work_arrangement,
         ]
     ).casefold()
+    # Heuristic: OR queries should match any token; plain/AND queries all tokens.
+    if re.search(r"\bOR\b", keywords or "", flags=re.IGNORECASE):
+        return any(token in haystack for token in tokens)
     return all(token in haystack for token in tokens)
 
 

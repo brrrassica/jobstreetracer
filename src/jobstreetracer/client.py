@@ -174,9 +174,11 @@ class JobStreetClient:
             self.headless = env_headless.strip().lower() in {"1", "true", "yes"}
         else:
             # Headless Chrome is often fingerprinted by Cloudflare; prefer a
-            # headed browser when a display is available so challenges can pass.
+            # headed browser when a display is available or can be virtualized.
             self.headless = not bool(
-                os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+                os.environ.get("DISPLAY")
+                or os.environ.get("WAYLAND_DISPLAY")
+                or _find_xvfb()
             )
         env_profile = os.environ.get("JOBSTREETRACER_BROWSER_PROFILE")
         if user_data_dir is not None:
@@ -432,8 +434,16 @@ class JobStreetClient:
                 page.wait_for_timeout(1000)
             if self._is_challenged(page):
                 self._handoff_for_captcha(f"{self.base_url}/id/jobs")
+                # handoff closes the browser; restart so callers have a live context.
+                self._ensure_browser()
         except Exception as exc:  # pragma: no cover - best effort only
             log.debug("warm-up failed: %s", exc)
+            # If the browser was closed mid-handoff, make sure callers can recover.
+            if self._context is None:
+                try:
+                    self._ensure_browser()
+                except Exception:
+                    pass
 
     def _request(
         self,
@@ -453,6 +463,7 @@ class JobStreetClient:
         last_error: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             self._throttle()
+            context = self._ensure_browser()
             try:
                 response = context.request.fetch(
                     url,
@@ -466,6 +477,12 @@ class JobStreetClient:
                 log.warning("request error (%s/%s): %s", attempt, self.max_retries, exc)
                 if attempt == self.max_retries:
                     break
+                # Browser/context may have been closed by a handoff; refresh.
+                try:
+                    self._close_browser()
+                    context = self._ensure_browser()
+                except Exception:
+                    pass
                 time.sleep(min(2 ** attempt + random.random(), 30))
                 continue
 
@@ -494,6 +511,7 @@ class JobStreetClient:
                 break
             if challenged:
                 self._warm_up()
+                context = self._ensure_browser()
             retry_after = resp_headers.get("retry-after")
             if retry_after and str(retry_after).isdigit():
                 time.sleep(min(int(retry_after), 30))
@@ -697,19 +715,47 @@ class JobStreetClient:
 
     def get_detail(self, job: Job) -> Job:
         url = job.url or f"{self.base_url}/id/job/{job.id}"
-        self._ensure_browser()
-        self._throttle()
-        page_obj = self._page
-        if page_obj is None:
-            raise JobStreetError("browser page not available")
-        resp = page_obj.goto(
-            url,
-            wait_until="domcontentloaded",
-            timeout=int(self.timeout * 1000),
-        )
-        page_obj.wait_for_timeout(1500)
-        self._last_request = time.monotonic()
-        status = resp.status if resp else 0
-        if status >= 400:
-            raise ApiError(f"HTTP {status} for {url}")
-        return parse_job_detail(page_obj.content(), job)
+        last_error: Exception | None = None
+        for attempt in range(1, self.max_retries + 1):
+            self._ensure_browser()
+            self._throttle()
+            page_obj = self._page
+            if page_obj is None:
+                raise JobStreetError("browser page not available")
+            try:
+                resp = page_obj.goto(
+                    url,
+                    wait_until="domcontentloaded",
+                    timeout=int(self.timeout * 1000),
+                )
+                page_obj.wait_for_timeout(1500)
+                self._last_request = time.monotonic()
+                status = resp.status if resp else 0
+                title = (page_obj.title() or "").lower()
+                challenged = status == 403 or "just a moment" in title or "attention required" in title
+                if challenged:
+                    last_error = BlockedError(f"HTTP {status} challenge for {url}")
+                    log.warning("blocked detail (%s/%s): %s", attempt, self.max_retries, last_error)
+                    if not self._handoff_for_captcha(url):
+                        self._warm_up()
+                    if attempt == self.max_retries:
+                        break
+                    time.sleep(min(2 ** attempt + random.random(), 30))
+                    continue
+                if status >= 400:
+                    raise ApiError(f"HTTP {status} for {url}")
+                return parse_job_detail(page_obj.content(), job)
+            except (BlockedError, ApiError):
+                raise
+            except Exception as exc:
+                last_error = exc
+                log.warning("detail request error (%s/%s): %s", attempt, self.max_retries, exc)
+                if attempt == self.max_retries:
+                    break
+                try:
+                    self._close_browser()
+                    self._ensure_browser()
+                except Exception:
+                    pass
+                time.sleep(min(2 ** attempt + random.random(), 30))
+        raise BlockedError(str(last_error)) if isinstance(last_error, BlockedError) else JobStreetError(str(last_error))
