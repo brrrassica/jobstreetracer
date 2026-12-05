@@ -179,3 +179,11 @@ def test_update_searches_resolves_none_like_load_config(tmp_path, monkeypatch) -
     parsed = update_searches(None, [{"name": "New", "keywords": "k"}])
     assert [s.name for s in parsed] == ["New"]
     assert 'name = "New"' in cfg.read_text(encoding="utf-8")
+
+def test_negative_daterange_normalized_to_none() -> None:
+    from jobstreetracer.config import SearchConfig
+
+    s = SearchConfig.from_dict({"keywords": "IoT", "daterange": -1})
+    assert s.daterange is None
+    s2 = SearchConfig.from_dict({"keywords": "IoT", "daterange": 0})
+    assert s2.daterange is None

@@ -80,12 +80,17 @@ class SearchConfig:
         where = str(data.get("where") or "").strip()
         name = str(data.get("name") or "").strip() or _slug(f"{keywords}-{where}")
         daterange = data.get("daterange")
+        parsed_daterange = None
+        if daterange not in (None, "", 0):
+            parsed_daterange = int(daterange)
+            if parsed_daterange <= 0:
+                parsed_daterange = None
         return cls(
             name=name,
             keywords=keywords,
             where=where,
             sort=str(data.get("sort") or "Relevance"),
-            daterange=int(daterange) if daterange not in (None, "", 0) else None,
+            daterange=parsed_daterange,
             worktype=str(data.get("worktype") or "").strip(),
             page_size=max(1, min(int(data.get("page_size") or 30), 100)),
             max_pages=max(1, int(data.get("max_pages") or 3)),

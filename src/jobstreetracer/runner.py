@@ -76,8 +76,10 @@ def _age_days(job: Job, now: datetime) -> float | None:
     if raw:
         try:
             listed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if listed.tzinfo is None:
+                listed = listed.replace(tzinfo=timezone.utc)
             return (now - listed).total_seconds() / 86_400
-        except ValueError:
+        except (ValueError, TypeError):
             pass
     display = (job.posted_display or job.listing_date_display or "").strip().lower()
     match = re.match(r"(\d+)\+?\s*d", display)

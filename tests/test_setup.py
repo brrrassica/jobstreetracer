@@ -108,8 +108,8 @@ def test_resolve_bridge_command_explicit_overrides(tmp_path: Path) -> None:
     cmd = setup.resolve_bridge_command(
         root=tmp_path, config_path=config_path, static_dir=static_dir
     )
-    assert cmd[cmd.index("--config") + 1] == str(config_path)
-    assert cmd[cmd.index("--static") + 1] == str(static_dir)
+    assert cmd[cmd.index("--config") + 1] == str(config_path.resolve())
+    assert cmd[cmd.index("--static") + 1] == str(static_dir.resolve())
 
 
 def test_command_string_posix_quoting(monkeypatch) -> None:

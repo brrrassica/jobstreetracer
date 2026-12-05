@@ -361,7 +361,11 @@ def cmd_setup(args: argparse.Namespace) -> int:
                 console.print(f"  {state.detail}")
         return 0
 
-    status = setup_status(host=args.host, port=args.port)
+    status = setup_status(
+        host=args.host,
+        port=args.port,
+        config_path=args.config,
+    )
     if args.json:
         print(json.dumps(status, indent=2))
         return 0

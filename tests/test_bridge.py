@@ -168,7 +168,13 @@ def test_setup_status_endpoint(run_server, monkeypatch) -> None:
     monkeypatch.setattr(
         bridge.bridge_setup,
         "setup_status",
-        lambda *, host, port: {"ok": True, "host": host, "port": port},
+        lambda *, host, port, config_path=None, static_dir=None: {
+            "ok": True,
+            "host": host,
+            "port": port,
+            "config_path": str(config_path) if config_path else "",
+            "static_dir": str(static_dir) if static_dir else "",
+        },
     )
     server = run_server()
     status, payload = server.get("/api/setup/status")
@@ -182,7 +188,11 @@ def test_setup_status_endpoint_ipv6(monkeypatch) -> None:
     monkeypatch.setattr(
         bridge.bridge_setup,
         "setup_status",
-        lambda *, host, port: {"ok": True, "host": host, "port": port},
+        lambda *, host, port, config_path=None, static_dir=None: {
+            "ok": True,
+            "host": host,
+            "port": port,
+        },
     )
     try:
         server = BridgeServer(("::1", 0), BridgeState(config_path=None, static_dir=None))

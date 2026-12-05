@@ -293,7 +293,12 @@ class BridgeHandler(SimpleHTTPRequestHandler):
     def _serve_setup_status(self) -> None:
         try:
             host, port = self.server.server_address[:2]  # type: ignore[misc]
-            status = bridge_setup.setup_status(host=str(host), port=int(port))
+            status = bridge_setup.setup_status(
+                host=str(host),
+                port=int(port),
+                config_path=self.state.config_path,
+                static_dir=self.state.static_dir,
+            )
             self._json(HTTPStatus.OK, status)
         except Exception as exc:
             log.exception("setup status failed")

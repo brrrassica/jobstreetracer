@@ -252,3 +252,15 @@ def test_run_once_with_no_searches_returns_empty_summary(tmp_path, monkeypatch) 
     assert json.dumps(summary.to_dict())  # serializable
     assert summary.searches == []
     assert summary.scanned == 0
+
+
+def test_age_days_handles_naive_listing_date() -> None:
+    from datetime import datetime, timezone
+
+    from jobstreetracer.runner import _age_days
+
+    job = Job(id="1", title="J", listing_date="2026-12-01T10:00:00")
+    now = datetime(2026, 12, 5, tzinfo=timezone.utc)
+    age = _age_days(job, now)
+    assert age is not None
+    assert 3 < age < 5

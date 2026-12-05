@@ -78,10 +78,18 @@ def resolve_bridge_command(
     if not python.exists():  # pragma: no cover - defensive
         python = Path(sys.executable or "python3")
     cmd = [str(python), "-m", "jobstreetracer.bridge", "--host", host, "--port", str(port)]
-    config = config_path or detect_config_path(root)
+    config = (
+        Path(config_path).expanduser().resolve()
+        if config_path
+        else detect_config_path(root)
+    )
     if config:
         cmd.extend(["--config", str(config)])
-    static = static_dir or detect_static_dir(root)
+    static = (
+        Path(static_dir).expanduser().resolve()
+        if static_dir
+        else detect_static_dir(root)
+    )
     if static:
         cmd.extend(["--static", str(static)])
     return cmd
@@ -319,7 +327,7 @@ def _write_windows_autostart(cmd: list[str]) -> Path:
     lines = [
         "@echo off",
         f'cd /d "{str(root).replace("%", "%%")}"',
-        f'start "" /min {subprocess.list2cmdline(cmd)}',
+        f'start "" /min {subprocess.list2cmdline(cmd).replace("%", "%%")}',
         "",
     ]
     script.write_text("\r\n".join(lines), encoding="utf-8")
@@ -517,20 +525,35 @@ def disable_autostart(*, root: Path | None = None) -> AutostartState:
     )
 
 
-def setup_status(*, root: Path | None = None, host: str = "127.0.0.1", port: int = 8765) -> dict[str, Any]:
+def setup_status(
+    *,
+    root: Path | None = None,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    config_path: Path | None = None,
+    static_dir: Path | None = None,
+) -> dict[str, Any]:
     root = (root or package_root()).resolve()
-    static_dir = detect_static_dir(root)
-    config_path = detect_config_path(root)
-    cmd = resolve_bridge_command(root=root, host=host, port=port, config_path=config_path, static_dir=static_dir)
+    static = (
+        Path(static_dir).expanduser().resolve()
+        if static_dir
+        else detect_static_dir(root)
+    )
+    config = (
+        Path(config_path).expanduser().resolve()
+        if config_path
+        else detect_config_path(root)
+    )
+    cmd = resolve_bridge_command(root=root, host=host, port=port, config_path=config, static_dir=static)
     return {
         "root": str(root),
         "python": sys.executable,
         "platform": sys.platform,
-        "static_dir": str(static_dir) if static_dir else "",
-        "config_path": str(config_path) if config_path else "",
+        "static_dir": str(static) if static else "",
+        "config_path": str(config) if config else "",
         "feed_url": f"http://{host}:{port}/api/feed",
         "bridge_url": f"http://{host}:{port}",
-        "pwa_url": f"http://{host}:{port}/jobstreetracer/" if static_dir else "https://brrrassica.github.io/jobstreetracer/",
+        "pwa_url": f"http://{host}:{port}/jobstreetracer/" if static else "https://brrrassica.github.io/jobstreetracer/",
         "command": cmd,
         "command_string": command_string(cmd),
         "autostart": autostart_status(root=root).to_dict(),
