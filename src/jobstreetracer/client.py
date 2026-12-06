@@ -201,6 +201,10 @@ class JobStreetClient:
         self._xvfb_proc: subprocess.Popen[bytes] | None = None
         self._virtual_display: str | None = None
         self._last_request = 0.0
+        # Set once a captcha handoff has been attempted for the current
+        # operation; guards the warm-up <-> handoff <-> ensure-browser cycle
+        # against unbounded recursion/restarts.
+        self._handoff_active = False
         self._pw = None
         self._browser = None
         self._context = None
@@ -269,7 +273,7 @@ class JobStreetClient:
         env.pop("WAYLAND_DISPLAY", None)
         return env
 
-    def _ensure_browser(self, *, visible: bool = False):
+    def _ensure_browser(self, *, visible: bool = False, warm_up: bool = True):
         if self._context is not None:
             return self._context
         from playwright.sync_api import sync_playwright
@@ -323,7 +327,8 @@ class JobStreetClient:
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
         )
         self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
-        self._warm_up()
+        if warm_up:
+            self._warm_up()
         return self._context
 
     def _close_browser(self) -> None:
@@ -383,16 +388,25 @@ class JobStreetClient:
 
     def _handoff_for_captcha(self, url: str) -> bool:
         """Close virtual browser, open on real display for human solve, then return."""
+        if self._handoff_active:
+            # Already handing off further up the stack, or a handoff was
+            # already attempted for this operation; never recurse into
+            # another one.
+            log.warning("captcha handoff already attempted; not retrying")
+            return False
         if not (self._real_display or self._real_wayland):
             log.error("captcha/challenge requires a visible display, but none is available")
             return False
+        self._handoff_active = True
         log.warning(
             "Cloudflare challenge needs human attention; opening browser on visible display: %s",
             url,
         )
         self._close_browser()
         try:
-            self._ensure_browser(visible=True)
+            # Skip warm-up here: the handoff navigates the page itself, and a
+            # nested warm-up would re-enter the handoff/captcha cycle.
+            self._ensure_browser(visible=True, warm_up=False)
             page = self._page
             if page is None:
                 return False
@@ -433,7 +447,13 @@ class JobStreetClient:
                     break
                 page.wait_for_timeout(1000)
             if self._is_challenged(page):
-                self._handoff_for_captcha(f"{self.base_url}/id/jobs")
+                if not self._handoff_for_captcha(f"{self.base_url}/id/jobs"):
+                    # Handoff was skipped, already attempted, or timed out;
+                    # relaunch without another warm-up so we don't recurse
+                    # into another handoff cycle. Callers see the challenge
+                    # and surface BlockedError from their own retry loops.
+                    self._ensure_browser(warm_up=False)
+                    return
                 # handoff closes the browser; restart so callers have a live context.
                 self._ensure_browser()
         except Exception as exc:  # pragma: no cover - best effort only
@@ -566,6 +586,9 @@ class JobStreetClient:
         if params:
             search_url = f"{search_url}?{urlencode(params)}"
 
+        # One captcha-handoff attempt per search; reset the guard here so
+        # later searches can hand off again.
+        self._handoff_active = False
         self._ensure_browser()
         self._throttle()
         page_obj = self._page
@@ -598,6 +621,7 @@ class JobStreetClient:
                     continue
                 if status >= 400:
                     raise ApiError(f"HTTP {status} for {search_url}")
+                last_error = None
                 break
             except (BlockedError, ApiError):
                 raise
@@ -609,9 +633,12 @@ class JobStreetClient:
                 time.sleep(min(2 ** attempt + random.random(), 30))
         else:
             raise JobStreetError(str(last_error))
-        if last_error and isinstance(last_error, BlockedError):
-            # loop exited via break on last attempt
-            raise last_error
+        if last_error is not None:
+            # Loop exited via break on a failed final attempt (challenge or
+            # navigation error); don't extract a stale page.
+            if isinstance(last_error, BlockedError):
+                raise last_error
+            raise JobStreetError(str(last_error))
 
         jobs, total = self._extract_search_page(page_obj)
         return SearchPage(
@@ -715,6 +742,8 @@ class JobStreetClient:
 
     def get_detail(self, job: Job) -> Job:
         url = job.url or f"{self.base_url}/id/job/{job.id}"
+        # One captcha-handoff attempt per detail fetch.
+        self._handoff_active = False
         last_error: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             self._ensure_browser()
