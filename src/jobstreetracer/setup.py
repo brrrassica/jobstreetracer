@@ -65,6 +65,26 @@ def detect_config_path(root: Path | None = None) -> Path | None:
     return None
 
 
+def _resolve_config_path(root: Path, config_path: Path | None = None) -> tuple[Path | None, str]:
+    if config_path:
+        resolved = Path(config_path).expanduser().resolve()
+        if resolved.is_file():
+            return resolved, ""
+        fallback = detect_config_path(root)
+        return fallback, f"Explicit config path not found: {resolved}"
+    return detect_config_path(root), ""
+
+
+def _resolve_static_dir(root: Path, static_dir: Path | None = None) -> tuple[Path | None, str]:
+    if static_dir:
+        resolved = Path(static_dir).expanduser().resolve()
+        if resolved.is_dir():
+            return resolved, ""
+        fallback = detect_static_dir(root)
+        return fallback, f"Explicit static dir not found: {resolved}"
+    return detect_static_dir(root), ""
+
+
 def resolve_bridge_command(
     *,
     root: Path | None = None,
@@ -78,18 +98,10 @@ def resolve_bridge_command(
     if not python.exists():  # pragma: no cover - defensive
         python = Path(sys.executable or "python3")
     cmd = [str(python), "-m", "jobstreetracer.bridge", "--host", host, "--port", str(port)]
-    config = (
-        Path(config_path).expanduser().resolve()
-        if config_path
-        else detect_config_path(root)
-    )
+    config, _ = _resolve_config_path(root, config_path)
     if config:
         cmd.extend(["--config", str(config)])
-    static = (
-        Path(static_dir).expanduser().resolve()
-        if static_dir
-        else detect_static_dir(root)
-    )
+    static, _ = _resolve_static_dir(root, static_dir)
     if static:
         cmd.extend(["--static", str(static)])
     return cmd
@@ -534,17 +546,16 @@ def setup_status(
     static_dir: Path | None = None,
 ) -> dict[str, Any]:
     root = (root or package_root()).resolve()
-    static = (
-        Path(static_dir).expanduser().resolve()
-        if static_dir
-        else detect_static_dir(root)
+    static, static_warning = _resolve_static_dir(root, static_dir)
+    config, config_warning = _resolve_config_path(root, config_path)
+    cmd = resolve_bridge_command(
+        root=root,
+        host=host,
+        port=port,
+        config_path=config,
+        static_dir=static,
     )
-    config = (
-        Path(config_path).expanduser().resolve()
-        if config_path
-        else detect_config_path(root)
-    )
-    cmd = resolve_bridge_command(root=root, host=host, port=port, config_path=config, static_dir=static)
+    warnings = [w for w in (config_warning, static_warning) if w]
     return {
         "root": str(root),
         "python": sys.executable,
@@ -556,6 +567,7 @@ def setup_status(
         "pwa_url": f"http://{host}:{port}/jobstreetracer/" if static else "https://brrrassica.github.io/jobstreetracer/",
         "command": cmd,
         "command_string": command_string(cmd),
+        "warnings": warnings,
         "autostart": autostart_status(root=root).to_dict(),
     }
 

@@ -104,12 +104,30 @@ def test_resolve_bridge_command_includes_detected_paths(tmp_path: Path) -> None:
 
 def test_resolve_bridge_command_explicit_overrides(tmp_path: Path) -> None:
     config_path = tmp_path / "custom.toml"
+    config_path.write_text('[app]\n', encoding='utf-8')
     static_dir = tmp_path / "static"
+    static_dir.mkdir()
     cmd = setup.resolve_bridge_command(
         root=tmp_path, config_path=config_path, static_dir=static_dir
     )
     assert cmd[cmd.index("--config") + 1] == str(config_path.resolve())
     assert cmd[cmd.index("--static") + 1] == str(static_dir.resolve())
+
+def test_resolve_bridge_command_missing_explicit_paths_fall_back(tmp_path: Path) -> None:
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("[app]\n", encoding="utf-8")
+    dist = tmp_path / "web" / "dist"
+    dist.mkdir(parents=True)
+    (dist / "index.html").write_text("<html></html>", encoding="utf-8")
+    cmd = setup.resolve_bridge_command(
+        root=tmp_path,
+        config_path=tmp_path / "missing.toml",
+        static_dir=tmp_path / "missing-dist",
+    )
+    # Falls back to detected paths instead of baking broken explicit ones.
+    assert cmd[cmd.index("--config") + 1] == str(cfg.resolve())
+    assert cmd[cmd.index("--static") + 1] == str(dist.resolve())
+
 
 
 def test_command_string_posix_quoting(monkeypatch) -> None:
@@ -476,3 +494,16 @@ def test_install_command_text_windows(monkeypatch, tmp_path: Path) -> None:
     assert "\r\n" in text
     assert ".venv\\Scripts\\pip install -e ." in text
     assert "--enable-autostart" in text
+
+def test_setup_status_warns_for_missing_explicit_paths(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("JOBSTREETRACER_CONFIG", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    info = setup.setup_status(
+        root=tmp_path,
+        config_path=tmp_path / "missing.toml",
+        static_dir=tmp_path / "missing-dist",
+    )
+    assert info["config_path"] == ""
+    assert info["static_dir"] == ""
+    assert any("missing.toml" in w for w in info["warnings"])
+    assert any("missing-dist" in w for w in info["warnings"])
