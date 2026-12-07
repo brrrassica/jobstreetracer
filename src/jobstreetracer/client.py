@@ -447,21 +447,18 @@ class JobStreetClient:
                     break
                 page.wait_for_timeout(1000)
             if self._is_challenged(page):
-                if not self._handoff_for_captcha(f"{self.base_url}/id/jobs"):
-                    # Handoff was skipped, already attempted, or timed out;
-                    # relaunch without another warm-up so we don't recurse
-                    # into another handoff cycle. Callers see the challenge
-                    # and surface BlockedError from their own retry loops.
-                    self._ensure_browser(warm_up=False)
-                    return
-                # handoff closes the browser; restart so callers have a live context.
-                self._ensure_browser()
+                solved = self._handoff_for_captcha(f"{self.base_url}/id/jobs")
+                # Handoff closes the browser; restart without re-warmup to avoid
+                # recursion when the challenge was not solved.
+                self._ensure_browser(warm_up=False)
+                if not solved:
+                    log.warning("challenge handoff did not clear; continuing without warm-up")
         except Exception as exc:  # pragma: no cover - best effort only
             log.debug("warm-up failed: %s", exc)
             # If the browser was closed mid-handoff, make sure callers can recover.
             if self._context is None:
                 try:
-                    self._ensure_browser()
+                    self._ensure_browser(warm_up=False)
                 except Exception:
                     pass
 
@@ -631,11 +628,7 @@ class JobStreetClient:
                 if attempt == self.max_retries:
                     break
                 time.sleep(min(2 ** attempt + random.random(), 30))
-        else:
-            raise JobStreetError(str(last_error))
         if last_error is not None:
-            # Loop exited via break on a failed final attempt (challenge or
-            # navigation error); don't extract a stale page.
             if isinstance(last_error, BlockedError):
                 raise last_error
             raise JobStreetError(str(last_error))

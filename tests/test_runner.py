@@ -264,3 +264,20 @@ def test_age_days_handles_naive_listing_date() -> None:
     age = _age_days(job, now)
     assert age is not None
     assert 3 < age < 5
+
+def test_matches_keywords_excludes_not_terms() -> None:
+    from jobstreetracer.runner import _matches_keywords
+
+    good = Job(id="1", title="Python developer", company="Acme")
+    bad = Job(id="2", title="Python manager", company="Acme")
+    assert _matches_keywords(good, "python NOT manager") is True
+    assert _matches_keywords(bad, "python NOT manager") is False
+
+
+def test_matches_keywords_handles_mixed_and_or_groups() -> None:
+    from jobstreetracer.runner import _matches_keywords
+
+    match = Job(id="1", title="Python Go developer", company="Acme")
+    no_go = Job(id="2", title="Python developer", company="Acme")
+    assert _matches_keywords(match, "python AND (go OR rust)") is True
+    assert _matches_keywords(no_go, "python AND (go OR rust)") is False

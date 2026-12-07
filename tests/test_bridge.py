@@ -473,18 +473,20 @@ def test_telegram_ignores_caller_supplied_token(
     """Credentials come from the local config; a hostile page's token is ignored."""
     sent: list[str] = []
 
-    class FakeResponse:
-        status_code = 200
-        text = ""
+    class FakeResp:
+        status = 200
+        def read(self):
+            return b'{"ok": true}'
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            pass
 
-        def json(self):
-            return {"ok": True}
+    def fake_urlopen(req, timeout=None):
+        sent.append(req.full_url)
+        return FakeResp()
 
-    monkeypatch.setattr(
-        bridge.requests,
-        "post",
-        lambda url, **kw: sent.append(url) or FakeResponse(),
-    )
+    monkeypatch.setattr(bridge, "urlopen", fake_urlopen)
     server = run_server(config_path=telegram_config)
     status, payload = server.post(
         "/api/telegram",
@@ -500,20 +502,20 @@ def test_telegram_ignores_caller_supplied_token(
 def test_telegram_relays_to_api(run_server, telegram_config, monkeypatch) -> None:
     sent: list[dict[str, Any]] = []
 
-    class FakeResponse:
-        def __init__(self, ok: bool = True, status_code: int = 200):
-            self._ok = ok
-            self.status_code = status_code
-            self.text = ""
+    class FakeResp:
+        status = 200
+        def read(self):
+            return b'{"ok": true, "description": ""}'
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            pass
 
-        def json(self):
-            return {"ok": self._ok, "description": "" if self._ok else "bad"}
+    def fake_urlopen(req, timeout=None):
+        sent.append({"url": req.full_url, "json": json.loads(req.data.decode())})
+        return FakeResp()
 
-    def fake_post(url, json=None, timeout=None, impersonate=None):
-        sent.append({"url": url, "json": json})
-        return FakeResponse()
-
-    monkeypatch.setattr(bridge.requests, "post", fake_post)
+    monkeypatch.setattr(bridge, "urlopen", fake_urlopen)
 
     server = run_server(config_path=telegram_config)
     status, payload = server.post(
@@ -535,16 +537,19 @@ def test_telegram_relays_to_api(run_server, telegram_config, monkeypatch) -> Non
 
 
 def test_telegram_reports_per_chat_errors(run_server, telegram_config, monkeypatch) -> None:
-    class FakeResponse:
-        status_code = 400
-        text = "Boom"
+    import io
+    from urllib.error import HTTPError
 
-        def json(self):
-            return {"ok": False, "description": "chat not found"}
+    def fake_urlopen(req, timeout=None):
+        raise HTTPError(
+            req.full_url,
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b'{"ok": false, "description": "chat not found"}'),
+        )
 
-    monkeypatch.setattr(
-        bridge.requests, "post", lambda url, **kw: FakeResponse()
-    )
+    monkeypatch.setattr(bridge, "urlopen", fake_urlopen)
 
     server = run_server(config_path=telegram_config)
     status, payload = server.post(

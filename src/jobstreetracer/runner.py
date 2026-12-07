@@ -91,17 +91,76 @@ def _age_days(job: Job, now: datetime) -> float | None:
     return None  # unknown age: keep rather than guess
 
 
-def _keyword_tokens(keywords: str) -> list[str]:
-    # Strip JobStreet quote/boolean syntax for loose local relevance matching.
-    cleaned = re.sub(r'["\'()]+', " ", keywords or "")
-    cleaned = re.sub(r"\b(AND|OR|NOT)\b", " ", cleaned, flags=re.IGNORECASE)
-    return [t.casefold() for t in re.split(r"\s+", cleaned.strip()) if t]
+def _split_top_level(text: str, op: str) -> list[str]:
+    """Split text on a top-level boolean operator (outside parens)."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    lower = text.lower()
+    op_lower = op.lower()
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+            i += 1
+            continue
+        if depth == 0 and lower.startswith(op_lower, i):
+            before = text[i - 1] if i > 0 else " "
+            after = text[i + len(op)] if i + len(op) < len(text) else " "
+            if not (before.isalnum() or before in "_-") and not (
+                after.isalnum() or after in "_-"
+            ):
+                parts.append("".join(buf))
+                buf = []
+                i += len(op)
+                continue
+        buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return parts
+
+
+def _group_terms(group: str) -> tuple[list[str], list[str], bool]:
+    """Return (positive_terms, negative_terms, has_or) for one query group."""
+    cleaned = re.sub(r'["\']+', " ", group or "")
+    cleaned = cleaned.replace("(", " ").replace(")", " ")
+    raw = [t for t in re.split(r"\s+", cleaned.strip()) if t]
+    positive: list[str] = []
+    negative: list[str] = []
+    negate_next = False
+    has_or = False
+    for token in raw:
+        upper = token.upper()
+        if upper == "NOT":
+            negate_next = True
+            continue
+        if upper == "AND":
+            negate_next = False
+            continue
+        if upper == "OR":
+            has_or = True
+            negate_next = False
+            continue
+        folded = token.casefold()
+        if negate_next:
+            negative.append(folded)
+            negate_next = False
+        else:
+            positive.append(folded)
+    return positive, negative, has_or
 
 
 def _matches_keywords(job: Job, keywords: str) -> bool:
     """Loose client-side relevance filter for broad JobStreet search results."""
-    tokens = _keyword_tokens(keywords)
-    if not tokens:
+    text = (keywords or "").strip()
+    if not text:
         return True
     haystack = " ".join(
         [
@@ -116,10 +175,20 @@ def _matches_keywords(job: Job, keywords: str) -> bool:
             job.work_arrangement,
         ]
     ).casefold()
-    # Heuristic: OR queries should match any token; plain/AND queries all tokens.
-    if re.search(r"\bOR\b", keywords or "", flags=re.IGNORECASE):
-        return any(token in haystack for token in tokens)
-    return all(token in haystack for token in tokens)
+    groups = _split_top_level(text, "AND")
+    for group in groups:
+        positives, negatives, has_or = _group_terms(group)
+        if any(token in haystack for token in negatives):
+            return False
+        if not positives:
+            continue
+        if has_or:
+            if not any(token in haystack for token in positives):
+                return False
+        else:
+            if not all(token in haystack for token in positives):
+                return False
+    return True
 
 
 def scrape_search(
