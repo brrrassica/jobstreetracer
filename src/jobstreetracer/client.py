@@ -205,6 +205,7 @@ class JobStreetClient:
         self._browser = None
         self._context = None
         self._page = None
+        self._handoff_in_progress = False
 
     # -- lifecycle -----------------------------------------------------
     def _start_xvfb(self) -> str | None:
@@ -269,7 +270,7 @@ class JobStreetClient:
         env.pop("WAYLAND_DISPLAY", None)
         return env
 
-    def _ensure_browser(self, *, visible: bool = False):
+    def _ensure_browser(self, *, visible: bool = False, warm_up: bool = True):
         if self._context is not None:
             return self._context
         from playwright.sync_api import sync_playwright
@@ -323,7 +324,8 @@ class JobStreetClient:
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
         )
         self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
-        self._warm_up()
+        if warm_up:
+            self._warm_up()
         return self._context
 
     def _close_browser(self) -> None:
@@ -383,16 +385,20 @@ class JobStreetClient:
 
     def _handoff_for_captcha(self, url: str) -> bool:
         """Close virtual browser, open on real display for human solve, then return."""
+        if self._handoff_in_progress:
+            log.warning("captcha handoff already in progress; skipping recursive restart")
+            return False
         if not (self._real_display or self._real_wayland):
             log.error("captcha/challenge requires a visible display, but none is available")
             return False
+        self._handoff_in_progress = True
         log.warning(
             "Cloudflare challenge needs human attention; opening browser on visible display: %s",
             url,
         )
         self._close_browser()
         try:
-            self._ensure_browser(visible=True)
+            self._ensure_browser(visible=True, warm_up=False)
             page = self._page
             if page is None:
                 return False
@@ -415,6 +421,7 @@ class JobStreetClient:
             return False
         finally:
             self._close_browser()
+            self._handoff_in_progress = False
 
     def _warm_up(self) -> None:
         """Visit a normal page so the browser has cookies/challenge clearance."""
@@ -433,15 +440,18 @@ class JobStreetClient:
                     break
                 page.wait_for_timeout(1000)
             if self._is_challenged(page):
-                self._handoff_for_captcha(f"{self.base_url}/id/jobs")
-                # handoff closes the browser; restart so callers have a live context.
-                self._ensure_browser()
+                solved = self._handoff_for_captcha(f"{self.base_url}/id/jobs")
+                # Handoff closes the browser; restart without re-warmup to avoid
+                # recursion when the challenge was not solved.
+                self._ensure_browser(warm_up=False)
+                if not solved:
+                    log.warning("challenge handoff did not clear; continuing without warm-up")
         except Exception as exc:  # pragma: no cover - best effort only
             log.debug("warm-up failed: %s", exc)
             # If the browser was closed mid-handoff, make sure callers can recover.
             if self._context is None:
                 try:
-                    self._ensure_browser()
+                    self._ensure_browser(warm_up=False)
                 except Exception:
                     pass
 
@@ -598,6 +608,7 @@ class JobStreetClient:
                     continue
                 if status >= 400:
                     raise ApiError(f"HTTP {status} for {search_url}")
+                last_error = None
                 break
             except (BlockedError, ApiError):
                 raise
@@ -607,11 +618,10 @@ class JobStreetClient:
                 if attempt == self.max_retries:
                     break
                 time.sleep(min(2 ** attempt + random.random(), 30))
-        else:
+        if last_error is not None:
+            if isinstance(last_error, BlockedError):
+                raise last_error
             raise JobStreetError(str(last_error))
-        if last_error and isinstance(last_error, BlockedError):
-            # loop exited via break on last attempt
-            raise last_error
 
         jobs, total = self._extract_search_page(page_obj)
         return SearchPage(
