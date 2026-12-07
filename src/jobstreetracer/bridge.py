@@ -26,9 +26,9 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import mimetypes
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import unquote, urlparse
-
-from curl_cffi import requests
+from urllib.request import Request, urlopen
 
 from . import __version__
 from .config import ConfigError, load_config, update_searches
@@ -269,18 +269,29 @@ class BridgeHandler(SimpleHTTPRequestHandler):
                     continue
                 payload["message_thread_id"] = int(topic_id)
             try:
-                response = requests.post(
+                data_bytes = json.dumps(payload).encode("utf-8")
+                req = Request(
                     f"{TELEGRAM_API}/bot{token}/sendMessage",
-                    json=payload,
-                    timeout=20,
-                    impersonate="chrome",
+                    data=data_bytes,
+                    headers={
+                        "Content-Type": "application/json",
+                        "User-Agent": "jobstreetracer/0.1",
+                    },
+                    method="POST",
                 )
-                data = response.json()
-                if response.status_code >= 400 or not data.get("ok"):
+                try:
+                    with urlopen(req, timeout=20) as resp:
+                        raw = resp.read()
+                        status_code = resp.status
+                except HTTPError as exc:
+                    raw = exc.read()
+                    status_code = exc.code
+                data = json.loads(raw.decode("utf-8", errors="replace"))
+                if status_code >= 400 or not data.get("ok"):
                     errors.append(
                         {
                             "chat_id": chat_id,
-                            "error": str(data.get("description") or response.text[:200]),
+                            "error": str(data.get("description") or raw[:200]),
                         }
                     )
                 else:

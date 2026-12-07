@@ -347,15 +347,15 @@ See [`web/README.md`](web/README.md) for the frontend quick start and
   96 search requests/day, plus detail fetches only when a new job appears. That
   is far below what a browser session generates.
 - No published rate limit is known and no `429` has been observed. The practical
-  risk is Cloudflare bot detection, not a quota. The client rotates browser
-  fingerprints, backs off on `403`/`429`/`5xx`, and cron uses `flock` to prevent
-  overlapping runs.
+  risk is Cloudflare bot detection, not a quota. The client uses a real
+  Playwright browser session (headed/Xvfb by default), backs off on
+  `403`/`429`/`5xx`, and cron uses `flock` to prevent overlapping runs.
 - Each additional `[[search]]` adds roughly 96 search requests/day at this
   interval; keep the 1-second delay if you add many.
 - The API page size cap observed is 100; this project caps at 100.
-- Cloudflare may challenge non-browser TLS fingerprints. The client uses
-  `curl_cffi` browser impersonation, which is why plain `curl`/`requests` gets
-  a 403 while this works.
+- Cloudflare may challenge non-browser automation fingerprints. The client uses
+  a Playwright browser session (with persistent profile) instead of plain HTTP
+  requests, which is why plain `curl`/`requests` gets a 403 while this works.
 - If JobStreet changes its markup or query parameters, update
   `docs/ENDPOINTS.md` and the selectors in `parsing.py`.
 - JobStreet may rate-limit or block; back off rather than retrying harder.

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import html
+import json
 import logging
 import time
 from dataclasses import dataclass, field
 from typing import Iterable
-
-from curl_cffi import requests
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 from .config import parse_chat_ids
 from .models import Job
@@ -19,6 +21,39 @@ TELEGRAM_API = "https://api.telegram.org"
 # Telegram applies its 4096 limit to the UTF-8 byte length *after* entity
 # parsing; keep ~300 bytes of headroom for the post-parse size.
 MAX_MESSAGE_BYTES = 3800
+
+
+class _HttpResponse:
+    def __init__(self, status_code: int, body: bytes):
+        self.status_code = status_code
+        self._body = body
+        self.text = body.decode("utf-8", errors="replace")
+
+    def json(self):
+        return json.loads(self.text)
+
+
+def _http_request(
+    method: str,
+    url: str,
+    *,
+    json_body: dict | None = None,
+    params: dict | None = None,
+    timeout: float = 30,
+) -> _HttpResponse:
+    if params:
+        url = f"{url}?{urlencode(params)}"
+    data = None
+    headers = {"User-Agent": "jobstreetracer/0.1"}
+    if json_body is not None:
+        data = json.dumps(json_body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = Request(url, data=data, headers=headers, method=method)
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            return _HttpResponse(resp.status, resp.read())
+    except HTTPError as exc:
+        return _HttpResponse(exc.code, exc.read())
 
 
 class NotificationError(RuntimeError):
@@ -209,9 +244,10 @@ class TelegramNotifier:
         if self.topic_id:
             payload["message_thread_id"] = int(self.topic_id)
         try:
-            response = requests.post(
+            response = _http_request(
+                "POST",
                 f"{TELEGRAM_API}/bot{self.token}/sendMessage",
-                json=payload,
+                json_body=payload,
                 timeout=self.timeout,
             )
         except Exception as exc:
@@ -238,15 +274,18 @@ class TelegramNotifier:
             )
 
     def get_me(self) -> dict:
-        response = requests.get(
-            f"{TELEGRAM_API}/bot{self.token}/getMe", timeout=self.timeout
+        response = _http_request(
+            "GET",
+            f"{TELEGRAM_API}/bot{self.token}/getMe",
+            timeout=self.timeout,
         )
         if response.status_code >= 400:
             raise NotificationError(f"getMe failed: HTTP {response.status_code}")
         return response.json().get("result", {})
 
     def get_chat(self, chat_id: str) -> dict:
-        response = requests.get(
+        response = _http_request(
+            "GET",
             f"{TELEGRAM_API}/bot{self.token}/getChat",
             params={"chat_id": chat_id},
             timeout=self.timeout,
