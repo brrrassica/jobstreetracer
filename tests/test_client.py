@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from jobstreetracer.client import JobStreetClient
+import pytest
+
+from jobstreetracer.client import JobStreetClient, JobStreetError
 from jobstreetracer.models import Job, SearchPage
 
 
@@ -91,3 +93,73 @@ def test_normalize_daterange_helpers() -> None:
     assert normalize_sort("Listed date") == "Listed date"  # unknown passthrough
     assert normalize_sort("") is None
     assert normalize_sort(None) is None
+
+
+class _StubResponse:
+    def __init__(self, status: int) -> None:
+        self.status = status
+
+
+def test_search_raises_when_final_attempt_fails() -> None:
+    """A navigation error on the last retry must surface as an error instead
+    of silently extracting results from a stale page."""
+    client = JobStreetClient(delay_seconds=0, max_retries=2)
+
+    class DeadPage:
+        def goto(self, url: str, **kwargs):
+            raise TimeoutError("navigation timed out")
+
+        def wait_for_timeout(self, ms: int) -> None:
+            pass
+
+        def title(self) -> str:
+            return ""
+
+        def evaluate(self, script: str):
+            return {"jobs": [], "total": 0}
+
+    client._ensure_browser = lambda: None  # type: ignore[method-assign]
+    client._page = DeadPage()  # type: ignore[assignment]
+
+    with pytest.raises(JobStreetError):
+        client.search("IoT")
+
+
+def test_search_clears_stale_error_on_success() -> None:
+    """A challenge on the first attempt must not poison a successful retry
+    with a stale BlockedError."""
+    client = JobStreetClient(delay_seconds=0, max_retries=3)
+    attempts = {"n": 0}
+
+    class FlakyPage:
+        def goto(self, url: str, **kwargs):
+            attempts["n"] += 1
+            return _StubResponse(403 if attempts["n"] == 1 else 200)
+
+        def wait_for_timeout(self, ms: int) -> None:
+            pass
+
+        def title(self) -> str:
+            return "Just a moment..." if attempts["n"] == 1 else "Job Search"
+
+        def evaluate(self, script: str):
+            return {"jobs": [], "total": 0}
+
+    client._ensure_browser = lambda: None  # type: ignore[method-assign]
+    client._page = FlakyPage()  # type: ignore[assignment]
+    client._handoff_for_captcha = lambda url: True  # type: ignore[method-assign]
+
+    result = client.search("IoT")
+    assert attempts["n"] == 2
+    assert result.jobs == []
+
+
+def test_handoff_guard_prevents_recursion() -> None:
+    """Once a handoff is in progress/attempted, further handoff calls must
+    bail out instead of recursing."""
+    client = JobStreetClient(delay_seconds=0)
+    client._handoff_active = True
+    try:
+        assert client._handoff_for_captcha("https://example.com/jobs") is False
+    finally:
+        client._handoff_active = False
