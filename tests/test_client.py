@@ -163,3 +163,152 @@ def test_handoff_guard_prevents_recursion() -> None:
         assert client._handoff_for_captcha("https://example.com/jobs") is False
     finally:
         client._handoff_active = False
+
+
+def test_ensure_browser_stops_driver_when_launch_fails(monkeypatch, tmp_path) -> None:
+    """A failed browser launch must stop the Playwright driver instead of
+    leaking it, so the next _ensure_browser() starts a clean one (#33)."""
+    import playwright.sync_api as pw_api
+
+    stopped: list[bool] = []
+
+    class FakeChromium:
+        def launch_persistent_context(self, *args, **kwargs):
+            raise RuntimeError("launch failed")
+
+    class FakePW:
+        chromium = FakeChromium()
+
+        def stop(self) -> None:
+            stopped.append(True)
+
+    fake_pw = FakePW()
+
+    class FakeDriver:
+        def start(self):
+            return fake_pw
+
+    monkeypatch.setattr(pw_api, "sync_playwright", FakeDriver)
+
+    client = JobStreetClient(
+        delay_seconds=0,
+        headless=True,
+        browser_executable="/nonexistent-browser",
+        user_data_dir=str(tmp_path / "profile"),
+    )
+    client._browser_env = lambda visible=False: None  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="launch failed"):
+        client._ensure_browser()
+    assert stopped == [True]
+    assert client._pw is None
+    assert client._context is None
+
+
+def test_search_refreshes_browser_on_generic_error() -> None:
+    """A crashed page must not poison remaining retries: search() refreshes
+    the browser like _request()/get_detail() do (#31)."""
+    client = JobStreetClient(delay_seconds=0, max_retries=2)
+    calls = {"close": 0, "ensure": 0}
+
+    class RecoverablePage:
+        def __init__(self, dead: bool) -> None:
+            self.dead = dead
+
+        def goto(self, url: str, **kwargs):
+            if self.dead:
+                raise RuntimeError("Target page crashed")
+            return _StubResponse(200)
+
+        def wait_for_timeout(self, ms: int) -> None:
+            pass
+
+        def title(self) -> str:
+            return "Job Search"
+
+        def evaluate(self, script: str):
+            return {"jobs": [], "total": 0}
+
+    dead_page = RecoverablePage(dead=True)
+    fresh_page = RecoverablePage(dead=False)
+    client._page = dead_page  # type: ignore[assignment]
+
+    def fake_close() -> None:
+        calls["close"] += 1
+        client._page = None  # type: ignore[assignment]
+
+    def fake_ensure() -> None:
+        calls["ensure"] += 1
+        # First ensure (pre-loop) hands out the crashing page; the refresh
+        # hands out a healthy one.
+        client._page = dead_page if calls["ensure"] == 1 else fresh_page  # type: ignore[assignment]
+
+    client._close_browser = fake_close  # type: ignore[method-assign]
+    client._ensure_browser = fake_ensure  # type: ignore[method-assign]
+
+    result = client.search("IoT")
+    assert calls == {"close": 1, "ensure": 2}
+    assert result.jobs == []
+
+
+def test_search_retries_after_solved_handoff_on_final_attempt() -> None:
+    """A challenge solved by the human on the last retry must still get one
+    final navigation instead of raising BlockedError (#32)."""
+    client = JobStreetClient(delay_seconds=0, max_retries=1)
+    attempts = {"n": 0}
+
+    class HandoffPage:
+        def goto(self, url: str, **kwargs):
+            attempts["n"] += 1
+            return _StubResponse(403 if attempts["n"] == 1 else 200)
+
+        def wait_for_timeout(self, ms: int) -> None:
+            pass
+
+        def title(self) -> str:
+            return "Just a moment..." if attempts["n"] == 1 else "Job Search"
+
+        def evaluate(self, script: str):
+            return {"jobs": [], "total": 0}
+
+    client._ensure_browser = lambda: None  # type: ignore[method-assign]
+    client._page = HandoffPage()  # type: ignore[assignment]
+    client._handoff_for_captcha = lambda url: True  # type: ignore[method-assign]
+
+    result = client.search("IoT")
+    assert attempts["n"] == 2
+    assert result.jobs == []
+
+
+def test_get_detail_retries_after_solved_handoff_on_final_attempt() -> None:
+    """Same as the search() handoff rescue, for get_detail() (#32)."""
+    client = JobStreetClient(delay_seconds=0, max_retries=1)
+    job = make_job("1")
+    job.url = "https://example.com/id/job/1"
+    attempts = {"n": 0}
+
+    class HandoffPage:
+        def goto(self, url: str, **kwargs):
+            attempts["n"] += 1
+            return _StubResponse(403 if attempts["n"] == 1 else 200)
+
+        def wait_for_timeout(self, ms: int) -> None:
+            pass
+
+        def title(self) -> str:
+            return "Just a moment..." if attempts["n"] == 1 else "Engineer"
+
+        def content(self) -> str:
+            return (
+                '<html><body><div data-automation="jobDetailsPage">'
+                '<h1 data-automation="job-detail-title">Engineer</h1>'
+                "</div></body></html>"
+            )
+
+    client._ensure_browser = lambda: None  # type: ignore[method-assign]
+    client._page = HandoffPage()  # type: ignore[assignment]
+    client._handoff_for_captcha = lambda url: True  # type: ignore[method-assign]
+
+    result = client.get_detail(job)
+    assert attempts["n"] == 2
+    assert result.title == "Engineer"
