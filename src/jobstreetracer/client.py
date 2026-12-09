@@ -305,12 +305,14 @@ class JobStreetClient:
         if executable:
             launch_args["executable_path"] = executable
         try:
-            self._context = self._pw.chromium.launch_persistent_context(
-                str(profile_dir), **launch_args
-            )
-        except Exception:
-            # Fall back to Playwright-managed chromium if system browser failed.
-            if "executable_path" in launch_args:
+            try:
+                self._context = self._pw.chromium.launch_persistent_context(
+                    str(profile_dir), **launch_args
+                )
+            except Exception:
+                # Fall back to Playwright-managed chromium if system browser failed.
+                if "executable_path" not in launch_args:
+                    raise
                 log.warning(
                     "failed to launch %s, falling back to playwright chromium",
                     executable,
@@ -319,8 +321,15 @@ class JobStreetClient:
                 self._context = self._pw.chromium.launch_persistent_context(
                     str(profile_dir), **launch_args
                 )
-            else:
-                raise
+        except Exception:
+            # Never leak the driver process: stop it so the next
+            # _ensure_browser() call starts a clean one.
+            try:
+                self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
+            raise
         self._browser = self._context.browser
         # Stealth: hide webdriver flag.
         self._context.add_init_script(
@@ -593,6 +602,7 @@ class JobStreetClient:
             raise JobStreetError("browser page not available")
 
         last_error: Exception | None = None
+        solved_handoff = False
         for attempt in range(1, self.max_retries + 1):
             try:
                 resp = page_obj.goto(
@@ -608,11 +618,12 @@ class JobStreetClient:
                 if challenged:
                     last_error = BlockedError(f"HTTP {status} challenge for {search_url}")
                     log.warning("blocked/server error (%s/%s): %s", attempt, self.max_retries, last_error)
-                    if not self._handoff_for_captcha(search_url):
+                    solved_handoff = self._handoff_for_captcha(search_url)
+                    if not solved_handoff:
                         self._warm_up()
                     self._ensure_browser()
                     page_obj = self._page
-                    if attempt == self.max_retries or page_obj is None:
+                    if page_obj is None or attempt == self.max_retries:
                         break
                     time.sleep(min(2 ** attempt + random.random(), 30))
                     continue
@@ -627,7 +638,40 @@ class JobStreetClient:
                 log.warning("request error (%s/%s): %s", attempt, self.max_retries, exc)
                 if attempt == self.max_retries:
                     break
+                # The page/context may have crashed or been closed; refresh the
+                # browser so the next attempt uses a live page, like
+                # _request()/get_detail() do.
+                try:
+                    self._close_browser()
+                    self._ensure_browser()
+                    page_obj = self._page
+                except Exception:
+                    pass
                 time.sleep(min(2 ** attempt + random.random(), 30))
+        if solved_handoff and isinstance(last_error, BlockedError) and page_obj is not None:
+            # The human solved the challenge on the final attempt; give the
+            # recovered session one last navigation before failing.
+            log.info("challenge solved after handoff; retrying navigation")
+            try:
+                resp = page_obj.goto(
+                    search_url,
+                    wait_until="domcontentloaded",
+                    timeout=int(self.timeout * 1000),
+                )
+                page_obj.wait_for_timeout(2500)
+                self._last_request = time.monotonic()
+                status = resp.status if resp else 0
+                title = (page_obj.title() or "").lower()
+                challenged = (
+                    status == 403
+                    or "just a moment" in title
+                    or "attention required" in title
+                )
+                if not challenged and status < 400:
+                    last_error = None
+            except Exception:
+                pass
+
         if last_error is not None:
             if isinstance(last_error, BlockedError):
                 raise last_error
@@ -738,6 +782,7 @@ class JobStreetClient:
         # One captcha-handoff attempt per detail fetch.
         self._handoff_active = False
         last_error: Exception | None = None
+        solved_handoff = False
         for attempt in range(1, self.max_retries + 1):
             self._ensure_browser()
             self._throttle()
@@ -758,7 +803,8 @@ class JobStreetClient:
                 if challenged:
                     last_error = BlockedError(f"HTTP {status} challenge for {url}")
                     log.warning("blocked detail (%s/%s): %s", attempt, self.max_retries, last_error)
-                    if not self._handoff_for_captcha(url):
+                    solved_handoff = self._handoff_for_captcha(url)
+                    if not solved_handoff:
                         self._warm_up()
                     if attempt == self.max_retries:
                         break
@@ -780,4 +826,30 @@ class JobStreetClient:
                 except Exception:
                     pass
                 time.sleep(min(2 ** attempt + random.random(), 30))
+        if solved_handoff and isinstance(last_error, BlockedError):
+            # The human solved the challenge on the final attempt; give the
+            # recovered session one last navigation before failing.
+            log.info("challenge solved after handoff; retrying detail navigation")
+            try:
+                self._ensure_browser()
+                page_obj = self._page
+                if page_obj is not None:
+                    resp = page_obj.goto(
+                        url,
+                        wait_until="domcontentloaded",
+                        timeout=int(self.timeout * 1000),
+                    )
+                    page_obj.wait_for_timeout(1500)
+                    self._last_request = time.monotonic()
+                    status = resp.status if resp else 0
+                    title = (page_obj.title() or "").lower()
+                    challenged = (
+                        status == 403
+                        or "just a moment" in title
+                        or "attention required" in title
+                    )
+                    if not challenged and status < 400:
+                        return parse_job_detail(page_obj.content(), job)
+            except Exception:
+                pass
         raise BlockedError(str(last_error)) if isinstance(last_error, BlockedError) else JobStreetError(str(last_error))
