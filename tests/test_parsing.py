@@ -92,3 +92,25 @@ def test_html_to_text_collapses_blank_lines() -> None:
     text = html_to_text("<p>A</p><p></p><p>B</p><br><ul><li>C</li></ul>")
     assert "A" in text and "B" in text and "- C" in text
     assert "\n\n\n" not in text
+
+def test_parse_job_detail_keeps_previous_values_when_extraction_empty() -> None:
+    """A partial layout change must not wipe stored description/expires data."""
+    import jobstreetracer.parsing as parsing
+
+    fallback = Job.from_search(
+        SEARCH_ITEM, base_url="https://id.jobstreet.com", search_name="test"
+    )
+    fallback.description_html = "<p>Old description</p>"
+    fallback.description_text = "Old description"
+    fallback.expires_at = "2026-12-01T00:00:00Z"
+
+    partial_html = (
+        '<html><div data-automation="jobDetailsPage">'
+        '<h2 data-automation="job-detail-title">Patched role</h2>'
+        "</div></html>"
+    )
+    updates = parsing.parse_job_detail(partial_html, fallback)
+    assert updates.description_html == "<p>Old description</p>"
+    assert updates.description_text == "Old description"
+    assert updates.expires_at == "2026-12-01T00:00:00Z"
+    assert updates.title == "Patched role"

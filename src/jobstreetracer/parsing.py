@@ -90,9 +90,9 @@ def parse_job_detail(html: str, fallback: Job) -> Job:
         "salary": _automation_text(soup, "job-detail-salary") or fallback.salary,
         "work_types": _automation_text(soup, "job-detail-work-type") or fallback.work_types,
         "classification": classification or fallback.classification,
-        "description_html": description_html,
-        "description_text": description_text,
-        "expires_at": expires_at,
+        "description_html": description_html or fallback.description_html,
+        "description_text": description_text or fallback.description_text,
+        "expires_at": expires_at or fallback.expires_at,
         "posted_display": posted_display or fallback.posted_display,
         "apply_url": fallback.url.rstrip("/") + "/apply" if fallback.url else "",
     }
