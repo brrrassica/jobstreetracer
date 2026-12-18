@@ -29,6 +29,8 @@ log = logging.getLogger(__name__)
 BASE_URL = "https://id.jobstreet.com"
 SEARCH_PATH = "/api/jobsearch/v5/search"
 MAX_PAGE_SIZE = 100
+# Transient HTTP statuses worth retrying with backoff (matches _request()).
+RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 
 # The API silently ignores unknown sortmode/daterange values, which used to
 # make searches return loosely-matched jobs of any age. Only these are valid:
@@ -293,7 +295,9 @@ class JobStreetClient:
             if self._virtual_display and browser_env.get("DISPLAY") == self._virtual_display:
                 args.append("--ozone-platform=x11")
         launch_args: dict[str, Any] = {
-            "headless": self.headless,
+            # A visible captcha handoff must be interactive on the real display;
+            # a forced-headless launch would be invisible and time out anyway.
+            "headless": False if visible else self.headless,
             "locale": self.locale,
             "extra_http_headers": {
                 "Accept-Language": "en-ID,en;q=0.9,id;q=0.8",
@@ -517,7 +521,7 @@ class JobStreetClient:
             resp_headers = {k.lower(): v for k, v in response.headers.items()}
             body = response.text()
             challenged = status == 403 or resp_headers.get("cf-mitigated") == "challenge"
-            if not challenged and status not in (429, 500, 502, 503, 504):
+            if not challenged and status not in RETRYABLE_STATUS:
                 if status >= 400:
                     raise ApiError(f"HTTP {status} for {url}")
                 return _Response(status_code=status, headers=resp_headers, text=body)
@@ -628,6 +632,22 @@ class JobStreetClient:
                     time.sleep(min(2 ** attempt + random.random(), 30))
                     continue
                 if status >= 400:
+                    if status in RETRYABLE_STATUS:
+                        last_error = ApiError(f"HTTP {status} for {search_url}")
+                        log.warning(
+                            "retryable status (%s/%s): %s",
+                            attempt,
+                            self.max_retries,
+                            last_error,
+                        )
+                        if attempt == self.max_retries:
+                            break
+                        retry_after = resp.header_value("retry-after") if resp else None
+                        if retry_after and retry_after.isdigit():
+                            time.sleep(min(int(retry_after), 30))
+                        else:
+                            time.sleep(min(2 ** attempt + random.random(), 30))
+                        continue
                     raise ApiError(f"HTTP {status} for {search_url}")
                 last_error = None
                 break
@@ -811,6 +831,22 @@ class JobStreetClient:
                     time.sleep(min(2 ** attempt + random.random(), 30))
                     continue
                 if status >= 400:
+                    if status in RETRYABLE_STATUS:
+                        last_error = ApiError(f"HTTP {status} for {url}")
+                        log.warning(
+                            "retryable detail status (%s/%s): %s",
+                            attempt,
+                            self.max_retries,
+                            last_error,
+                        )
+                        if attempt == self.max_retries:
+                            break
+                        retry_after = resp.header_value("retry-after") if resp else None
+                        if retry_after and retry_after.isdigit():
+                            time.sleep(min(int(retry_after), 30))
+                        else:
+                            time.sleep(min(2 ** attempt + random.random(), 30))
+                        continue
                     raise ApiError(f"HTTP {status} for {url}")
                 return parse_job_detail(page_obj.content(), job)
             except (BlockedError, ApiError):
