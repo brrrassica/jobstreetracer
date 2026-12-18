@@ -163,6 +163,21 @@ def build_messages(
             plain = _plain_block(job)
             plain_limit = available - (_byte_size(separator) if current else 0)
             block = _truncate_plain(plain, max(0, plain_limit))
+            if not block:
+                # The fallback itself has no room (oversized header/extreme
+                # constraints). Flush the current message first so the job at
+                # least gets a fresh message with only the small header; if it
+                # still cannot render, the job id is excluded below so it is
+                # not marked notified despite being absent from any message.
+                if current_ids:
+                    messages.append((current, current_ids))
+                    current = "<b>JobStreetracer</b> · continued"
+                    current_ids = []
+                separator = "\n\n"
+                available = max_bytes - _byte_size(current) - _byte_size(separator)
+                block = _truncate_plain(_plain_block(job), max(0, available))
+                if not block:
+                    continue
         current += separator + block
         current_ids.append(job.id)
 
@@ -218,20 +233,25 @@ class TelegramNotifier:
             )
 
         result = NotificationResult()
+        failures: list[str] = []
         for message, ids in build_messages(jobs, header=header):
             for chat_id in self.chat_ids:
                 try:
                     self._send_message(message, chat_id=chat_id)
                 except NotificationError as exc:
-                    # Some chats may already have this message; record its ids
-                    # so the runner marks them notified and no chat gets a
-                    # duplicate on the next run. Over-marking beats re-sending.
-                    raise NotificationError(
-                        str(exc), sent_ids=result.sent_ids + ids
-                    ) from exc
+                    # Keep going so the remaining chats still receive the
+                    # message; aggregate failures into one error afterwards.
+                    failures.append(f"{chat_id}: {exc}")
+            # Chats that did get this message must not receive duplicates on
+            # the next run: record the message's ids as delivered so the
+            # runner marks them notified. Over-marking beats re-sending.
             result.sent_ids.extend(ids)
             result.messages += 1
             time.sleep(0.4)
+        if failures:
+            raise NotificationError(
+                "; ".join(failures), sent_ids=result.sent_ids
+            )
         return result
 
     def _send_message(self, text: str, *, chat_id: str, retry: bool = True) -> None:

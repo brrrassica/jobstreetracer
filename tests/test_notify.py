@@ -64,12 +64,15 @@ def test_send_jobs_fans_out_to_every_chat(monkeypatch) -> None:
 
 
 def test_send_jobs_partial_failure_reports_delivered_ids(monkeypatch) -> None:
-    """When chat 222 rejects the first message (after chat 111 got it), the ids
-    for that message must appear in sent_ids so the runner marks them notified
-    and the next run doesn't re-send them to chat 111."""
+    """A failing chat must not abort the remaining recipients; ids of messages
+    delivered to at least one chat appear in sent_ids, and the aggregated
+    error is raised only after every chat was attempted."""
     notifier = TelegramNotifier("token", ["111", "222"])
+    delivered: list[str] = []
 
     def fake_send(text: str, *, chat_id: str, retry: bool = True) -> None:
+        title = "Job A" if "Job A" in text else "Job B"
+        delivered.append(f"{chat_id}:{title}")
         if chat_id == "222" and "Job A" in text:
             raise NotificationError("recipient blocked the bot")
 
@@ -89,7 +92,11 @@ def test_send_jobs_partial_failure_reports_delivered_ids(monkeypatch) -> None:
     job2 = make_job("B", title="Job B")
     with pytest.raises(NotificationError) as exc_info:
         notifier.send_jobs([job1, job2])
-    assert exc_info.value.sent_ids == ["A"]
+    # Chat 222's failure no longer aborts chat 111's delivery of Job B, and
+    # both chats still receive the second message.
+    assert exc_info.value.sent_ids == ["A", "B"]
+    assert "recipient blocked the bot" in str(exc_info.value)
+    assert delivered == ["111:Job A", "222:Job A", "111:Job B", "222:Job B"]
 
 
 def test_build_messages_truncation_produces_valid_html() -> None:
@@ -201,3 +208,14 @@ def test_send_jobs_accepts_numeric_topic(monkeypatch) -> None:
     monkeypatch.setattr("jobstreetracer.notify.time.sleep", lambda _: None)
     result = notifier.send_jobs([make_job("1")])
     assert result.sent_ids == ["1"]
+
+def test_build_messages_excludes_ids_when_nothing_fits(monkeypatch) -> None:
+    """With a header that eats the whole byte budget, an unrenderable job must
+    not be booked as delivered in a message it does not appear in."""
+    from jobstreetracer.notify import build_messages
+
+    header = "<b>" + "x" * 5000 + "</b>"
+    jobs = [make_job("1", title="Tiny")]
+    messages = build_messages(jobs, header=header, max_bytes=4000)
+    all_ids = [job_id for _, ids in messages for job_id in ids]
+    assert "1" not in all_ids
