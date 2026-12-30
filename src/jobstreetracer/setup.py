@@ -391,22 +391,33 @@ def enable_autostart(
     if sys.platform.startswith("linux"):
         chosen = method if method in {"linux-login", "linux-user-service"} else "linux-login"
         try:
-            # Remove the other mechanism first so only one artifact starts the
-            # bridge at login (otherwise both may run and fight over the port).
-            if chosen == "linux-user-service":
-                _remove_linux_desktop()
-            else:
-                _remove_linux_user_service()
+            # Write/enable the new artifact first, then remove the other
+            # mechanism so only one artifact starts the bridge at login
+            # (otherwise both may run and fight over the port). Writing first
+            # keeps the previously working autostart intact if the new one
+            # fails to install.
             if chosen == "linux-user-service":
                 path = _write_linux_user_service(cmd)
             else:
                 path = _write_linux_desktop(cmd)
+            cleanup_warning = ""
+            try:
+                if chosen == "linux-user-service":
+                    _remove_linux_desktop()
+                else:
+                    _remove_linux_user_service()
+            except Exception as exc:
+                # The new artifact is in place; a leftover alternate mechanism
+                # is reported but must not fail the enable.
+                cleanup_warning = f"could not remove previous autostart artifact: {exc}"
             state = autostart_status(root=root)
             state.command = command_string(cmd)
             state.path = str(path)
             state.method = chosen
             state.enabled = True
             state.detail = f"Autostart enabled via {chosen}."
+            if cleanup_warning:
+                state.detail += f" ({cleanup_warning})"
             return state
         except Exception as exc:
             return AutostartState(
