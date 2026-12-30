@@ -191,7 +191,7 @@ export function SetupWizard({
       await navigator.clipboard.writeText(text);
       onToast(label);
     } catch {
-      onToast("Could not copy automatically — select and copy the text manually.", true);
+      onToast("Could not copy automatically. Select and copy the text manually.", true);
     }
   };
 
@@ -403,7 +403,7 @@ export function SetupWizard({
             {!bridgeOk ? (
               <div className="notice notice-warn">
                 Connect to the local bridge in step 1 to enable one-click autostart. You can still copy the
-                bootstrap command there — it enables autostart as part of setup.
+                bootstrap command there; it enables autostart as part of setup.
               </div>
             ) : (
               <>
