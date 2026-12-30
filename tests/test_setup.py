@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -375,6 +377,25 @@ def test_enable_autostart_reports_write_failure(linux_env: Path, tmp_path: Path,
     assert state.detail == "Failed to enable autostart."
 
 
+def test_enable_autostart_failure_preserves_previous_artifact(
+    linux_env: Path, tmp_path: Path, monkeypatch
+) -> None:
+    service_state = setup.enable_autostart(root=tmp_path, method="linux-user-service")
+    assert service_state.enabled is True
+    unit = linux_env / "systemd" / "user" / setup.LINUX_USER_UNIT
+    assert unit.is_file()
+
+    def boom(cmd: list[str]) -> Path:
+        raise OSError("disk on fire")
+
+    monkeypatch.setattr(setup, "_write_linux_desktop", boom)
+    state = setup.enable_autostart(root=tmp_path, method="linux-login")
+    assert state.enabled is False
+    assert "disk on fire" in state.error
+    # The previously working unit must survive the failed enable.
+    assert unit.is_file()
+
+
 def test_disable_autostart_is_idempotent(linux_env: Path, tmp_path: Path) -> None:
     state = setup.disable_autostart(root=tmp_path)
     assert state.supported is True
@@ -472,6 +493,53 @@ def test_setup_status_falls_back_to_github_pages(tmp_path: Path, monkeypatch) ->
     assert info["static_dir"] == ""
     assert info["config_path"] == ""
     assert info["pwa_url"] == "https://brrrassica.github.io/jobstreetracer/"
+
+
+# --------------------------------------------------------------------------
+# cmd_setup exit codes
+# --------------------------------------------------------------------------
+def _setup_args(**overrides):
+    defaults = dict(
+        install_command=False,
+        enable_autostart=True,
+        disable_autostart=False,
+        json=True,
+        host="127.0.0.1",
+        port=8765,
+        config=None,
+        method="auto",
+    )
+    defaults.update(overrides)
+    return argparse.Namespace(**defaults)
+
+
+def test_cmd_setup_json_returns_nonzero_on_error(monkeypatch, capsys) -> None:
+    from jobstreetracer import cli
+
+    failing = setup.AutostartState(
+        supported=True,
+        enabled=False,
+        method="linux-login",
+        error="disk on fire",
+        detail="Failed to enable autostart.",
+    )
+    monkeypatch.setattr(cli, "enable_autostart", lambda **kwargs: failing)
+    assert cli.cmd_setup(_setup_args()) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"] == "disk on fire"
+
+
+def test_cmd_setup_json_returns_zero_on_success(monkeypatch, capsys) -> None:
+    from jobstreetracer import cli
+
+    ok = setup.AutostartState(
+        supported=True,
+        enabled=True,
+        method="linux-login",
+        detail="Autostart enabled via linux-login.",
+    )
+    monkeypatch.setattr(cli, "enable_autostart", lambda **kwargs: ok)
+    assert cli.cmd_setup(_setup_args()) == 0
 
 
 # --------------------------------------------------------------------------

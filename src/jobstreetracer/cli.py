@@ -347,18 +347,18 @@ def cmd_setup(args: argparse.Namespace) -> int:
             state = disable_autostart()
         if args.json:
             print(json.dumps(state.to_dict(), indent=2))
-        elif state.error:
+            return 1 if state.error else 0
+        if state.error:
             console.print(f"[red]Autostart error:[/red] {state.error}")
             if state.detail:
                 console.print(state.detail)
             return 1
-        else:
-            verb = "enabled" if state.enabled else "disabled"
-            console.print(f"[green]Autostart {verb}[/green] ({state.method})")
-            if state.path:
-                console.print(f"  Path: {state.path}")
-            if state.detail:
-                console.print(f"  {state.detail}")
+        verb = "enabled" if state.enabled else "disabled"
+        console.print(f"[green]Autostart {verb}[/green] ({state.method})")
+        if state.path:
+            console.print(f"  Path: {state.path}")
+        if state.detail:
+            console.print(f"  {state.detail}")
         return 0
 
     status = setup_status(
