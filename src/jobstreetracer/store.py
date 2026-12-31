@@ -157,25 +157,27 @@ class JobStore:
         new_jobs: list[Job] = []
         with self.conn:
             for job in jobs:
-                existing = self.conn.execute(
-                    "SELECT id FROM jobs WHERE id = ?", (job.id,)
-                ).fetchone()
                 job.last_seen = now
                 job.raw = job.raw or {}
-                if existing is None:
+                # One atomic statement decides insert-vs-refresh: the store is
+                # shared across processes (WAL + busy_timeout), and the old
+                # check-then-insert SELECT let two runs both see the row as
+                # missing, crashing the loser with IntegrityError on the
+                # primary key. DO NOTHING loses that race cleanly, and the
+                # cursor rowcount tells us whether we actually inserted.
+                if self._insert(job, first_seen=now).rowcount == 1:
                     job.first_seen = now
                     job.is_new = True
-                    self._insert(job)
                     new_jobs.append(job)
                 else:
                     job.is_new = False
                     self._refresh(job)
         return new_jobs
 
-    def _insert(self, job: Job) -> None:
+    def _insert(self, job: Job, *, first_seen: str) -> sqlite3.Cursor:
         values = {
             "id": job.id,
-            "first_seen": job.first_seen,
+            "first_seen": first_seen,
             "last_seen": job.last_seen,
             "title": job.title,
             "company": job.company,
@@ -205,8 +207,9 @@ class JobStore:
         }
         placeholders = ", ".join("?" for _ in FIELDS)
         columns = ", ".join(FIELDS)
-        self.conn.execute(
-            f"INSERT INTO jobs ({columns}) VALUES ({placeholders})",
+        return self.conn.execute(
+            f"INSERT INTO jobs ({columns}) VALUES ({placeholders}) "
+            "ON CONFLICT(id) DO NOTHING",
             [values[name] for name in FIELDS],
         )
 
