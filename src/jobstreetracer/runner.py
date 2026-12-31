@@ -417,15 +417,19 @@ def run_once(
             )
         else:
             if dry_run:
-                # Mirror the real run's selection: stored-but-unnotified jobs
-                # (backlog, oldest first) plus genuinely new ones, capped like
-                # get_unnotified.
-                unnotified = store.unnotified_ids()
-                backlog = sorted(
-                    (job for job in all_jobs.values() if job.id in unnotified),
-                    key=lambda job: job.first_seen,
-                )
-                fresh = [job for job in all_jobs.values() if job.is_new]
+                # Mirror the real run's selection: read the stored backlog
+                # from the store (same ORDER BY first_seen as the live path,
+                # so jobs that fell off the feed stay in the preview) rather
+                # than filtering the current scan, then append this scan's
+                # unseen jobs - a real run stamps them first_seen=now, after
+                # every backlog row - and cap at notify_max_jobs.
+                backlog = store.get_unnotified(limit=config.notify_max_jobs)
+                backlog_ids = {job.id for job in backlog}
+                fresh = [
+                    job
+                    for job in all_jobs.values()
+                    if job.is_new and job.id not in backlog_ids
+                ]
                 pending = (backlog + fresh)[: config.notify_max_jobs]
             else:
                 pending = store.get_unnotified(limit=config.notify_max_jobs)

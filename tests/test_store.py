@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 
 from jobstreetracer.models import Job
 from jobstreetracer.store import JobStore
@@ -33,6 +34,47 @@ def test_upsert_dedupes_and_updates(tmp_path) -> None:
         recent = store.recent_jobs(10)
         assert len(recent) == 3
         assert next(job for job in recent if job.id == "2").title == "Updated"
+    finally:
+        store.close()
+
+
+def test_upsert_refreshes_id_committed_by_concurrent_writer(tmp_path) -> None:
+    """Two runs share the store (WAL + busy_timeout): an id committed by the
+    other run between this run's read and write must be refreshed, not crash
+    the batch with sqlite3.IntegrityError."""
+    store = JobStore(tmp_path / "jobs.db")
+    try:
+        other = sqlite3.connect(tmp_path / "jobs.db")
+        try:
+            other.execute(
+                "INSERT INTO jobs (id, first_seen, last_seen) VALUES ('1', ?, ?)",
+                ("2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"),
+            )
+            other.commit()
+        finally:
+            other.close()
+
+        # Simulate the lost race: this run believed the row was missing and
+        # inserts the same id. It must fall back to the refresh path.
+        assert store.upsert_jobs([make_job("1", title="Raced")]) == []
+        stored = store.recent_jobs(1)[0]
+        assert stored.title == "Raced"
+        # The winner's first_seen survives the lost race untouched.
+        assert stored.first_seen == "2026-01-01T00:00:00+00:00"
+    finally:
+        store.close()
+
+
+def test_insert_conflict_loses_race_with_zero_rowcount(tmp_path) -> None:
+    """The insert itself is atomic: a duplicate id hits ON CONFLICT DO
+    NOTHING and reports zero rows changed instead of raising
+    sqlite3.IntegrityError (the old bare INSERT's failure mode)."""
+    store = JobStore(tmp_path / "jobs.db")
+    try:
+        assert store._insert(make_job("1"), first_seen="2026-01-01T00:00:00+00:00").rowcount == 1
+        assert store._insert(make_job("1"), first_seen="2026-01-02T00:00:00+00:00").rowcount == 0
+        stored = store.recent_jobs(1)[0]
+        assert stored.first_seen == "2026-01-01T00:00:00+00:00"
     finally:
         store.close()
 
